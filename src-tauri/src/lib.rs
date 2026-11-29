@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
+#[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 use walkdir::WalkDir;
 
