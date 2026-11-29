@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "updatedAt": "2026-11-28T00:00:00Z",
+  "categories": [
+    {
+      "id": "housing-utilities",
+      "name": "Housing & Utilities",
+      "subcategories": [
+        "Home Improvement & Hardware",
+        "Electric, Gas & Water",
+        "Internet, Phone & Cable",
+        "Furnishings & Appliances",
+        "Property Services & HOA"
+      ]
+    },
+    {
+      "id": "food-dining",
+      "name": "Food & Dining",
+      "subcategories": [
+        "Groceries & Supermarkets",
+        "Restaurants & Dining Out",
+        "Coffee, Bakery & Snacks",
+        "Food Delivery & Takeout"
+      ]
+    },
+    {
+      "id": "cycling",
+      "name": "Cycling",
+      "subcategories": [
+        "Bikes, Frames & Wheels",
+        "Bike Parts, Gear & Apparel",
+        "Bike Shops & Service",
+        "Race Entries, Clubs & Licensing",
+        "Training Apps, Coaching & Media"
+      ]
+    },
+    {
+      "id": "transportation",
+      "name": "Transportation",
+      "subcategories": [
+        "Gas & EV Charging",
+        "Auto Maintenance & Parts",
+        "Parking, Tolls & Transit",
+        "Rideshare & Taxi",
+        "Auto Insurance & Registration"
+      ]
+    },
+    {
+      "id": "travel",
+      "name": "Travel & Lodging",
+      "subcategories": [
+        "Airlines & Flights",
+        "Hotels & Vacation Rentals",
+        "Car Rentals",
+        "Travel Activities & Cruises"
+      ]
+    },
+    {
+      "id": "shopping",
+      "name": "Shopping & Retail",
+      "subcategories": [
+        "General Merchandise",
+        "Clothing & Apparel",
+        "Electronics & Software",
+        "Department Stores",
+        "Books, Hobbies & Sporting Goods"
+      ]
+    },
+    {
+      "id": "health",
+      "name": "Health & Medical",
+      "subcategories": [
+        "Pharmacy & Prescriptions",
+        "Doctor, Dental & Vision",
+        "Fitness & Gym",
+        "Health Insurance"
+      ]
+    },
+    {
+      "id": "entertainment",
+      "name": "Entertainment & Subscriptions",
+      "subcategories": [
+        "Streaming & Digital Media",
+        "Events, Concerts & Movies",
+        "News, Magazines & Memberships"
+      ]
+    },
+    {
+      "id": "family-pets",
+      "name": "Family, Education & Pets",
+      "subcategories": [
+        "Childcare & Tuition",
+        "Veterinary & Pet Supplies",
+        "Gifts & Donations"
+      ]
+    },
+    {
+      "id": "fees-services",
+      "name": "Fees, Taxes & Services",
+      "subcategories": [
+        "Bank & Card Annual Fees",
+        "Interest & Late Charges",
+        "Professional & Legal Services",
+        "Insurance & Taxes"
+      ]
+    }
+  ]
+}

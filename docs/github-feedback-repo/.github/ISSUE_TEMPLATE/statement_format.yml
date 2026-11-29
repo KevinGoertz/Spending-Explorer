@@ -1,0 +1,33 @@
+name: Bank or Card Statement Format Request
+description: Request parsing support for a credit card or bank PDF/CSV layout
+title: "[Statement Format]: "
+labels: ["statement-format"]
+body:
+  - type: markdown
+    attributes:
+      value: "**Privacy First:** Never upload real statements or account numbers. Only paste anonymized text lines with fake amounts and merchant names."
+  - type: input
+    id: issuer
+    attributes:
+      label: Card Issuer / Bank Name & Country
+      placeholder: "e.g., Chase Sapphire (US), TD Visa (Canada), Amex Platinum"
+    validations:
+      required: true
+  - type: dropdown
+    id: file_type
+    attributes:
+      label: Statement File Type
+      options:
+        - PDF Statement
+        - CSV Export
+        - OFX / QFX
+    validations:
+      required: true
+  - type: textarea
+    id: sample_rows
+    attributes:
+      label: Anonymized Sample Rows (Copy/Paste 3-5 lines)
+      description: Replace any personal info, card numbers, and real store/dates with dummy values.
+      render: text
+    validations:
+      required: true

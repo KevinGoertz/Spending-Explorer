@@ -1,0 +1,6 @@
+{
+  "name": "LedgerSpan",
+  "description": "Multi-year credit card statement extractor, category mapper, and annual spending report analyzer for Windows shared drives and statement archives.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
