@@ -1,46 +1,20 @@
 import React, { useRef, useState } from 'react';
-import { Check, Code2, Copy, Download, Plus, RotateCcw, Terminal, Trash2, Upload } from 'lucide-react';
-import {
-  CategorizedTransaction,
-  CategoryConfig,
-  MappingConfig,
-  PayeeAliasConfig,
-  ScanSettings,
-} from '../types/finance';
+import { Download, Plus, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { CategoryConfig } from '../types/finance';
 import { downloadTextFile } from '../utils/download';
 import {
   buildCategoriesCsv,
-  buildPayeeAliasesCsv,
-  buildPayeeMappingCsv,
   parseCategoriesFile,
 } from '../utils/payeeMappingFile';
-import {
-  generatePowerShellLauncher,
-  generateWindowsNodeScannerScript,
-} from '../utils/windowsScriptGenerator';
-import {
-  generatePythonCliScript,
-  generatePythonRequirements,
-} from '../utils/pythonCliGenerator';
 
 interface ConfigEditorProps {
   categoryConfig: CategoryConfig;
-  aliasConfig: PayeeAliasConfig;
-  mappingConfig: MappingConfig;
-  transactions: CategorizedTransaction[];
-  scanSettings: ScanSettings;
-  focusYear: number;
   onUpdateCategories: (next: CategoryConfig) => void;
   onResetDefaultCategories: () => void;
 }
 
 export const ConfigEditor: React.FC<ConfigEditorProps> = ({
   categoryConfig,
-  aliasConfig,
-  mappingConfig,
-  transactions,
-  scanSettings,
-  focusYear,
   onUpdateCategories,
   onResetDefaultCategories,
 }) => {
@@ -52,32 +26,6 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({
 
   const [newCategoryName, setNewCategoryName] = useState('');
   const [newSubInputs, setNewSubInputs] = useState<Record<string, string>>({});
-
-  // Windows network drive script parameters
-  const [windowsRootPath, setWindowsRootPath] = useState(
-    '\\\\FILESERVER\\Finance\\CreditCards'
-  );
-  const [showPythonSource, setShowPythonSource] = useState(false);
-  const [copiedPython, setCopiedPython] = useState(false);
-
-  const pythonScriptText = generatePythonCliScript({
-    windowsRootPath,
-    includePattern: scanSettings.includePatterns,
-    excludePattern: scanSettings.excludePatterns,
-    directoryKeywords: scanSettings.directoryKeywords,
-    requireDirectoryMatch: scanSettings.requireDirectoryMatch,
-    focusYear,
-  });
-
-  const handleCopyPython = async () => {
-    try {
-      await navigator.clipboard.writeText(pythonScriptText);
-      setCopiedPython(true);
-      setTimeout(() => setCopiedPython(false), 2000);
-    } catch {
-      setShowPythonSource(true);
-    }
-  };
 
   const syncJsonView = (next: CategoryConfig) => {
     onUpdateCategories(next);
@@ -194,241 +142,6 @@ export const ConfigEditor: React.FC<ConfigEditorProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Local Python CLI Extractor (shown first for immediate access) */}
-      <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
-        <div className="flex items-start gap-3">
-          <Terminal className="w-5 h-5 text-slate-700 mt-0.5 shrink-0" />
-          <div>
-            <h2 className="text-xl font-semibold text-slate-900">
-              Local Python CLI Extractor (Windows Shared Network Drive)
-            </h2>
-            <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-              Run locally in Python against your Windows network share (<span className="font-mono">\\SERVER\Share\...</span>) to discover PDFs inside <span className="font-mono">{scanSettings.directoryKeywords.join(', ') || 'all subdirectories'}</span>, extract every transaction, and write <span className="font-mono">transactions.csv</span> for upload into this dashboard.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Windows Network Share or Drive Root Path
-            </label>
-            <input
-              type="text"
-              value={windowsRootPath}
-              onChange={(e) => setWindowsRootPath(e.target.value)}
-              placeholder="\\FILESERVER\Finance\CreditCards"
-              className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Active Directory & File Filters (from Statement Scanner)
-            </label>
-            <input
-              type="text"
-              readOnly
-              value={`${scanSettings.includePatterns} · Dirs: ${
-                scanSettings.directoryKeywords.join(', ') || 'Any'
-              }`}
-              className="w-full px-3 py-2 text-xs font-mono bg-slate-100 border border-slate-200 rounded-md text-slate-600"
-            />
-          </div>
-        </div>
-
-        {/* Python CLI Download & Commands */}
-        <div className="bg-slate-50 border border-slate-200 rounded-md p-4 space-y-3">
-          <div className="text-xs font-semibold text-slate-900">
-            Step 1: Download (or copy) Python CLI & Config Files into a local folder
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() =>
-                downloadTextFile(
-                  pythonScriptText,
-                  'analyze_statements.py',
-                  'text/x-python'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Download analyze_statements.py
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCopyPython}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              {copiedPython ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-teal-700" />
-                  Copied Script
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  Copy Python Script
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowPythonSource((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Code2 className="w-3.5 h-3.5" />
-              {showPythonSource ? 'Hide Code' : 'View Code'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                downloadTextFile(
-                  generatePythonRequirements(),
-                  'requirements.txt',
-                  'text/plain'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              requirements.txt
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                downloadTextFile(
-                  JSON.stringify(
-                    {
-                      includePatterns: scanSettings.includePatterns,
-                      excludePatterns: scanSettings.excludePatterns,
-                      directoryKeywords: scanSettings.directoryKeywords,
-                      requireDirectoryMatch: scanSettings.requireDirectoryMatch,
-                    },
-                    null,
-                    2
-                  ),
-                  'scanner.config.json',
-                  'application/json'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              scanner.config.json
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                downloadTextFile(
-                  buildPayeeAliasesCsv(transactions, aliasConfig, scanSettings.excludePayments),
-                  'payee-aliases.csv',
-                  'text/csv'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              payee-aliases.csv
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                downloadTextFile(
-                  buildPayeeMappingCsv(transactions, mappingConfig, scanSettings.excludePayments),
-                  'payee-mappings.csv',
-                  'text/csv'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              payee-mappings.csv
-            </button>
-          </div>
-
-          {showPythonSource && (
-            <textarea
-              readOnly
-              value={pythonScriptText}
-              rows={14}
-              spellCheck={false}
-              onClick={(e) => e.currentTarget.select()}
-              className="w-full p-3 font-mono text-[11px] bg-slate-900 text-slate-100 rounded-md border border-slate-700"
-            />
-          )}
-
-          <div className="text-xs font-semibold text-slate-900 pt-2">
-            Step 2: Run locally on Windows to generate transactions.csv
-          </div>
-          <pre className="p-3 bg-slate-900 text-slate-100 rounded text-[11px] font-mono overflow-x-auto leading-relaxed">
-{`pip install -r requirements.txt
-python analyze_statements.py --root "${windowsRootPath}" --year ${focusYear} --output transactions.csv`}
-          </pre>
-        </div>
-
-        {/* Optional PowerShell / Node Alternative */}
-        <div className="pt-2 border-t border-slate-200">
-          <div className="text-xs text-slate-500 mb-2">
-            Optional PowerShell / Node.js local runner:
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() =>
-                downloadTextFile(
-                  generatePowerShellLauncher({
-                    windowsRootPath,
-                    includePattern: scanSettings.includePatterns,
-                    excludePattern: scanSettings.excludePatterns,
-                    directoryKeywords: scanSettings.directoryKeywords,
-                    requireDirectoryMatch: scanSettings.requireDirectoryMatch,
-                    focusYear,
-                    categoryConfig,
-                    mappingConfig,
-                  }),
-                  'Analyze-Statements.ps1',
-                  'text/plain'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Analyze-Statements.ps1
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                downloadTextFile(
-                  generateWindowsNodeScannerScript({
-                    windowsRootPath,
-                    includePattern: scanSettings.includePatterns,
-                    excludePattern: scanSettings.excludePatterns,
-                    directoryKeywords: scanSettings.directoryKeywords,
-                    requireDirectoryMatch: scanSettings.requireDirectoryMatch,
-                    focusYear,
-                  }),
-                  'scan-statements.mjs',
-                  'text/javascript'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              scan-statements.mjs
-            </button>
-          </div>
-        </div>
-      </div>
-
       {/* Categories & Subcategories Config Editor */}
       <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">

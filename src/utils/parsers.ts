@@ -788,19 +788,32 @@ export function parseOfxStatement(
   return transactions;
 }
 
+function compactDescKey(desc: string): string {
+  return desc.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
 export function deduplicateTransactions(
   existing: Transaction[],
   incoming: Transaction[]
 ): { merged: Transaction[]; addedCount: number; duplicateCount: number } {
   const seen = new Set<string>();
   const baseKeyOf = (t: Transaction) =>
-    `${t.date}|${t.amount.toFixed(2)}|${t.normalizedMerchant}|${t.cardName}`;
+    `${t.date}|${t.amount.toFixed(2)}|${compactDescKey(t.description)}`;
 
-  const existingCounts = new Map<string, number>();
+  // Track occurrences per (sourcePath, baseKey) within existing so legitimate identical
+  // charges inside a single statement keep distinct indices (1, 2, ...), while cross-source
+  // or cross-run imports share occ=1 and get deduplicated cleanly.
+  const existingBySourceCounts = new Map<string, Map<string, number>>();
   for (const tx of existing) {
+    const src = tx.sourcePath || tx.sourceFile || 'existing';
+    let fileMap = existingBySourceCounts.get(src);
+    if (!fileMap) {
+      fileMap = new Map<string, number>();
+      existingBySourceCounts.set(src, fileMap);
+    }
     const base = baseKeyOf(tx);
-    const occ = (existingCounts.get(base) || 0) + 1;
-    existingCounts.set(base, occ);
+    const occ = (fileMap.get(base) || 0) + 1;
+    fileMap.set(base, occ);
     seen.add(`${base}|${occ}`);
   }
 
@@ -833,4 +846,75 @@ export function deduplicateTransactions(
 
   merged.sort((a, b) => b.date.localeCompare(a.date));
   return { merged, addedCount, duplicateCount };
+}
+
+/**
+ * Cleans duplicates out of an already-loaded transaction archive (for example when
+ * Python CLI transactions.csv and desktop PDF scans were both imported into the same list).
+ * Preserves legitimate identical charges from the exact same file & raw description,
+ * while collapsing cross-file or spacing-variant duplicates (preferring spaced descriptions
+ * and manually categorized entries).
+ */
+export function deduplicateExistingArchive(
+  transactions: Transaction[]
+): { cleaned: Transaction[]; removedCount: number } {
+  const baseKeyOf = (t: Transaction) =>
+    `${t.date}|${t.amount.toFixed(2)}|${compactDescKey(t.description)}`;
+
+  const groups = new Map<string, Transaction[]>();
+  for (const tx of transactions) {
+    const k = baseKeyOf(tx);
+    const list = groups.get(k);
+    if (list) list.push(tx);
+    else groups.set(k, [tx]);
+  }
+
+  const cleaned: Transaction[] = [];
+  let removedCount = 0;
+
+  for (const list of groups.values()) {
+    if (list.length === 1) {
+      cleaned.push(list[0]);
+      continue;
+    }
+
+    // Group by (sourcePath, normalized spacing description): two identical rows inside
+    // one single statement with identical raw text are treated as genuine separate charges.
+    // Rows differing in sourcePath OR raw spacing (e.g. "MississaugaON" vs "Mississauga ON")
+    // represent duplicate extractions of the same underlying transaction.
+    const byVariant = new Map<string, Transaction[]>();
+    for (const tx of list) {
+      const variantKey = `${tx.sourcePath || tx.sourceFile || ''}|||${tx.description.trim().toUpperCase()}`;
+      const bucket = byVariant.get(variantKey);
+      if (bucket) bucket.push(tx);
+      else byVariant.set(variantKey, [tx]);
+    }
+
+    const variants = Array.from(byVariant.values());
+    if (variants.length === 1) {
+      // All entries share the exact same sourcePath and exact raw description -> genuine repeat charges
+      cleaned.push(...variants[0]);
+      continue;
+    }
+
+    // Multiple extraction variants exist for this (date, amount, compactDesc):
+    // Keep the best variant (prefer manualCategory, then more spaces in description)
+    // up to the max occurrence count found in any single variant.
+    const maxCount = Math.max(...variants.map((v) => v.length));
+    variants.sort((a, b) => {
+      const aManual = a.some((t) => Boolean(t.manualCategory)) ? 1 : 0;
+      const bManual = b.some((t) => Boolean(t.manualCategory)) ? 1 : 0;
+      if (bManual !== aManual) return bManual - aManual;
+      const aSpaces = (a[0].description.match(/\s/g) || []).length;
+      const bSpaces = (b[0].description.match(/\s/g) || []).length;
+      return bSpaces - aSpaces;
+    });
+
+    const chosen = variants[0].slice(0, maxCount);
+    cleaned.push(...chosen);
+    removedCount += list.length - chosen.length;
+  }
+
+  cleaned.sort((a, b) => b.date.localeCompare(a.date));
+  return { cleaned, removedCount };
 }

@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useState } from 'react';
-import { FileOutput, FolderOpen } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, FileOutput, FilePlus2, FolderOpen, Save, Upload } from 'lucide-react';
 import {
   ActiveSection,
   CategoryConfig,
   ImportedFileRecord,
   MappingConfig,
+  MappingViewMode,
   PayeeAliasConfig,
   PayeeAliasRule,
   PayeeCategoryMapping,
   RuleMatchType,
   ScanSettings,
   Transaction,
+  TransactionFilterState,
 } from './types/finance';
 import {
   categorizeTransactions,
@@ -26,13 +28,28 @@ import {
   SAMPLE_STARTER_ALIASES,
   SAMPLE_STARTER_MAPPINGS,
 } from './utils/demoData';
+import { downloadTextFile } from './utils/download';
 import { Sidebar } from './components/Sidebar';
 import { AnnualBarChart } from './components/AnnualBarChart';
 import { YearBreakdownView } from './components/YearBreakdownView';
 import { MappingWorkbench } from './components/MappingWorkbench';
-import { StatementScanner } from './components/StatementScanner';
 import { ConfigEditor } from './components/ConfigEditor';
+import { PythonExtractorView } from './components/PythonExtractorView';
 import { ReportView } from './components/ReportView';
+import { DataSyncView } from './components/DataSyncView';
+import {
+  clearAllLocalPersistence,
+  disconnectLocalDataFolder,
+  IDB_KEYS,
+  idbGet,
+  idbSet,
+  loadFourCsvsFromFolder,
+  LocalFolderConnection,
+  pickLocalDataFolder,
+  restoreLocalFolderConnection,
+  saveFourCsvsToFolder,
+} from './utils/localPersistence';
+import { deduplicateExistingArchive } from './utils/parsers';
 
 const STORAGE_KEYS = {
   CATEGORIES: 'ledgerspan_categories_v1',
@@ -130,9 +147,15 @@ function safeReadStorage<T>(key: string, fallback: T): T {
   }
 }
 
-function safeWriteStorage(key: string, value: unknown): void {
+function safeWriteStorage(key: string, value: unknown, maxChars = 1_500_000): void {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    if (serialized.length > maxChars) {
+      // Avoid overflowing the ~5 MB localStorage quota (IndexedDB holds full datasets)
+      localStorage.removeItem(key);
+      return;
+    }
+    localStorage.setItem(key, serialized);
   } catch {
     // Ignore quota overflow for large transaction archives
   }
@@ -178,65 +201,224 @@ export default function App() {
 
   const [selectedYear, setSelectedYear] = useState<number>(2025);
 
-  // Load /categories.config.json on first run if no user customization exists,
-  // and ensure Cycling default category is merged once for returning users
-  useEffect(() => {
-    const hasSaved = localStorage.getItem(STORAGE_KEYS.CATEGORIES);
-    if (!hasSaved) {
-      fetch('/categories.config.json')
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data: CategoryConfig | null) => {
-          if (data && Array.isArray(data.categories)) {
-            setCategoryConfig(data);
-          }
-        })
-        .catch(() => {});
-      return;
-    }
+  const [localFolder, setLocalFolder] = useState<LocalFolderConnection | null>(null);
+  const [folderAutoSave, setFolderAutoSave] = useState<boolean>(true);
+  const [folderNeedsPermission, setFolderNeedsPermission] = useState<boolean>(false);
+  const [folderSyncStatus, setFolderSyncStatus] = useState<string | null>(null);
+  const [fileMenuOpen, setFileMenuOpen] = useState<boolean>(false);
+  const [showNewConfirmModal, setShowNewConfirmModal] = useState<boolean>(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [mappingMode, setMappingMode] = useState<MappingViewMode>('transactions');
+  const [groupTransactions, setGroupTransactions] = useState<boolean>(false);
+  const [txFilter, setTxFilter] = useState<TransactionFilterState>({
+    year: 'ALL',
+    month: 'ALL',
+    category: 'ALL',
+    subcategory: 'ALL',
+    account: 'ALL',
+    search: '',
+  });
 
-    const cyclingSeedKey = 'ledgerspan_cycling_default_v1';
-    if (!localStorage.getItem(cyclingSeedKey)) {
-      localStorage.setItem(cyclingSeedKey, '1');
-      const cyclingDefault = FALLBACK_CATEGORIES.categories.find((c) => c.id === 'cycling');
-      if (cyclingDefault) {
-        setCategoryConfig((prev) => {
-          const exists = prev.categories.some(
-            (c) => c.name.trim().toLowerCase() === 'cycling'
-          );
-          if (exists) return prev;
-          return {
-            ...prev,
-            updatedAt: new Date().toISOString(),
-            categories: [...prev.categories, cyclingDefault],
-          };
-        });
+  const idbHydratedRef = useRef(false);
+  const folderReadyRef = useRef(false);
+  const fileMenuRef = useRef<HTMLDivElement>(null);
+  const workspaceFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!fileMenuOpen && !showNewConfirmModal) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        fileMenuOpen &&
+        fileMenuRef.current &&
+        !fileMenuRef.current.contains(e.target as Node)
+      ) {
+        setFileMenuOpen(false);
       }
-    }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFileMenuOpen(false);
+        setShowNewConfirmModal(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [fileMenuOpen, showNewConfirmModal]);
+
+  // Hydrate from IndexedDB & connected local folder on mount
+  useEffect(() => {
+    let cancelled = false;
+
+    const hydrate = async () => {
+      const [idbCats, idbAliases, idbMappings, idbTxs, idbFiles, idbSettings, idbAutoSave] =
+        await Promise.all([
+          idbGet<CategoryConfig>(IDB_KEYS.CATEGORIES),
+          idbGet<PayeeAliasConfig>(IDB_KEYS.ALIASES),
+          idbGet<MappingConfig>(IDB_KEYS.MAPPINGS),
+          idbGet<Transaction[]>(IDB_KEYS.TRANSACTIONS),
+          idbGet<ImportedFileRecord[]>(IDB_KEYS.FILES),
+          idbGet<ScanSettings>(IDB_KEYS.SETTINGS),
+          idbGet<boolean>(IDB_KEYS.AUTO_SAVE_ENABLED),
+        ]);
+
+      if (cancelled) return;
+
+      let resolvedCats = safeReadStorage(STORAGE_KEYS.CATEGORIES, FALLBACK_CATEGORIES);
+      if (idbCats && Array.isArray(idbCats.categories) && idbCats.categories.length > 0) {
+        resolvedCats = idbCats;
+        setCategoryConfig(idbCats);
+      } else if (!localStorage.getItem(STORAGE_KEYS.CATEGORIES)) {
+        try {
+          const res = await fetch('/categories.config.json');
+          if (res.ok) {
+            const data = (await res.json()) as CategoryConfig;
+            if (data && Array.isArray(data.categories)) {
+              resolvedCats = data;
+              setCategoryConfig(data);
+            }
+          }
+        } catch {
+          // Ignore
+        }
+      }
+
+      const cyclingSeedKey = 'ledgerspan_cycling_default_v1';
+      if (!localStorage.getItem(cyclingSeedKey)) {
+        localStorage.setItem(cyclingSeedKey, '1');
+        const cyclingDefault = FALLBACK_CATEGORIES.categories.find((c) => c.id === 'cycling');
+        if (
+          cyclingDefault &&
+          !resolvedCats.categories.some((c) => c.name.trim().toLowerCase() === 'cycling')
+        ) {
+          resolvedCats = {
+            ...resolvedCats,
+            updatedAt: new Date().toISOString(),
+            categories: [...resolvedCats.categories, cyclingDefault],
+          };
+          setCategoryConfig(resolvedCats);
+        }
+      }
+
+      if (idbAliases && Array.isArray(idbAliases.rules)) {
+        const localRulesLen = safeReadStorage<PayeeAliasConfig>(STORAGE_KEYS.ALIASES, {
+          version: 1,
+          updatedAt: '',
+          rules: [],
+        }).rules.length;
+        if (idbAliases.rules.length > 0 || localRulesLen === 0) {
+          setAliasConfig(idbAliases);
+        }
+      }
+
+      if (idbMappings && Array.isArray(idbMappings.mappings)) {
+        const localMapLen = safeReadStorage<MappingConfig>(STORAGE_KEYS.MAPPINGS, {
+          version: 1,
+          updatedAt: '',
+          mappings: [],
+        }).mappings.length;
+        if (idbMappings.mappings.length > 0 || localMapLen === 0) {
+          setMappingConfig(idbMappings);
+        }
+      }
+
+      const resolvedSettings = idbSettings ? { ...DEFAULT_SETTINGS, ...idbSettings } : scanSettings;
+      if (idbSettings) {
+        setScanSettings(resolvedSettings);
+      }
+
+      if (Array.isArray(idbTxs) && idbTxs.length > 0) {
+        setRawTransactions(idbTxs);
+      }
+      if (Array.isArray(idbFiles) && idbFiles.length > 0) {
+        setImportedFiles(idbFiles);
+      }
+      if (typeof idbAutoSave === 'boolean') {
+        setFolderAutoSave(idbAutoSave);
+      }
+
+      // Restore connected local folder (Tauri path or FileSystemDirectoryHandle)
+      const conn = await restoreLocalFolderConnection();
+      if (!cancelled && conn) {
+        setLocalFolder(conn);
+        try {
+          const loaded = await loadFourCsvsFromFolder(
+            conn,
+            resolvedCats,
+            resolvedSettings.invertCsvSigns,
+            false
+          );
+          if (!cancelled) {
+            if (loaded.categoryConfig) setCategoryConfig(loaded.categoryConfig);
+            if (loaded.aliasConfig) setAliasConfig(loaded.aliasConfig);
+            if (loaded.mappingConfig) setMappingConfig(loaded.mappingConfig);
+            if (loaded.transactions) setRawTransactions(loaded.transactions);
+            if (loaded.importedFiles) setImportedFiles(loaded.importedFiles);
+            setFolderNeedsPermission(false);
+            if (loaded.foundAnyFile) {
+              setFolderSyncStatus(
+                `Loaded ${loaded.loadedFiles.join(', ')} from local folder (${conn.label}).`
+              );
+            }
+            folderReadyRef.current = true;
+          }
+        } catch (err) {
+          if (!cancelled && err instanceof Error && err.message === 'PERMISSION_REQUIRED') {
+            setFolderNeedsPermission(true);
+            setFolderSyncStatus(
+              `Click "Reconnect & Load" to re-authorize browser access to "${conn.label}".`
+            );
+          }
+        }
+      }
+
+      if (!cancelled) {
+        idbHydratedRef.current = true;
+      }
+    };
+
+    hydrate();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
     safeWriteStorage(STORAGE_KEYS.CATEGORIES, categoryConfig);
+    if (idbHydratedRef.current) void idbSet(IDB_KEYS.CATEGORIES, categoryConfig);
   }, [categoryConfig]);
 
   useEffect(() => {
     safeWriteStorage(STORAGE_KEYS.ALIASES, aliasConfig);
+    if (idbHydratedRef.current) void idbSet(IDB_KEYS.ALIASES, aliasConfig);
   }, [aliasConfig]);
 
   useEffect(() => {
     safeWriteStorage(STORAGE_KEYS.MAPPINGS, mappingConfig);
+    if (idbHydratedRef.current) void idbSet(IDB_KEYS.MAPPINGS, mappingConfig);
   }, [mappingConfig]);
 
   useEffect(() => {
-    safeWriteStorage(STORAGE_KEYS.TRANSACTIONS, rawTransactions);
+    safeWriteStorage(STORAGE_KEYS.TRANSACTIONS, rawTransactions, 400_000);
+    if (idbHydratedRef.current) void idbSet(IDB_KEYS.TRANSACTIONS, rawTransactions);
   }, [rawTransactions]);
 
   useEffect(() => {
-    safeWriteStorage(STORAGE_KEYS.FILES, importedFiles);
+    safeWriteStorage(STORAGE_KEYS.FILES, importedFiles, 400_000);
+    if (idbHydratedRef.current) void idbSet(IDB_KEYS.FILES, importedFiles);
   }, [importedFiles]);
 
   useEffect(() => {
     safeWriteStorage(STORAGE_KEYS.SETTINGS, scanSettings);
+    if (idbHydratedRef.current) void idbSet(IDB_KEYS.SETTINGS, scanSettings);
   }, [scanSettings]);
+
+  useEffect(() => {
+    if (idbHydratedRef.current) void idbSet(IDB_KEYS.AUTO_SAVE_ENABLED, folderAutoSave);
+  }, [folderAutoSave]);
 
   const categorizedTransactions = useMemo(
     () =>
@@ -248,6 +430,161 @@ export default function App() {
       ),
     [rawTransactions, aliasConfig.rules, mappingConfig.mappings, categoryConfig]
   );
+
+  // Debounced auto-save to connected local folder (4 CSV files on disk)
+  useEffect(() => {
+    if (!localFolder || !folderAutoSave || folderNeedsPermission || !folderReadyRef.current) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      saveFourCsvsToFolder(
+        localFolder,
+        {
+          transactions: categorizedTransactions,
+          categoryConfig,
+          aliasConfig,
+          mappingConfig,
+          excludePayments: scanSettings.excludePayments,
+        },
+        false
+      )
+        .then(() => {
+          setFolderSyncStatus(
+            `Auto-saved 4 CSVs to "${localFolder.label}" at ${new Date().toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}.`
+          );
+        })
+        .catch((err) => {
+          if (err instanceof Error && err.message === 'PERMISSION_REQUIRED') {
+            setFolderNeedsPermission(true);
+            setFolderSyncStatus(
+              `Click "Reconnect & Load" to resume auto-saving to "${localFolder.label}".`
+            );
+          }
+        });
+    }, 600);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    localFolder,
+    folderAutoSave,
+    folderNeedsPermission,
+    categorizedTransactions,
+    categoryConfig,
+    aliasConfig,
+    mappingConfig,
+    scanSettings.excludePayments,
+  ]);
+
+  const handleConnectLocalFolder = async () => {
+    try {
+      const conn = await pickLocalDataFolder();
+      setLocalFolder(conn);
+      setFolderNeedsPermission(false);
+      const loaded = await loadFourCsvsFromFolder(
+        conn,
+        categoryConfig,
+        scanSettings.invertCsvSigns,
+        true
+      );
+      if (loaded.foundAnyFile) {
+        if (loaded.categoryConfig) setCategoryConfig(loaded.categoryConfig);
+        if (loaded.aliasConfig) setAliasConfig(loaded.aliasConfig);
+        if (loaded.mappingConfig) setMappingConfig(loaded.mappingConfig);
+        if (loaded.transactions) setRawTransactions(loaded.transactions);
+        if (loaded.importedFiles) setImportedFiles(loaded.importedFiles);
+        setFolderSyncStatus(
+          `Connected "${conn.label}" and loaded ${loaded.loadedFiles.join(', ')}.`
+        );
+      } else {
+        await saveFourCsvsToFolder(
+          conn,
+          {
+            transactions: categorizedTransactions,
+            categoryConfig,
+            aliasConfig,
+            mappingConfig,
+            excludePayments: scanSettings.excludePayments,
+          },
+          true
+        );
+        setFolderSyncStatus(
+          `Connected "${conn.label}" and saved initial 4 CSV files to disk.`
+        );
+      }
+      folderReadyRef.current = true;
+    } catch (err) {
+      if (err instanceof Error && err.message === 'CANCELLED') return;
+      setFolderSyncStatus(
+        err instanceof Error ? err.message : 'Could not connect local data folder.'
+      );
+    }
+  };
+
+  const handleLoadFromLocalFolder = async (connOverride?: LocalFolderConnection) => {
+    const conn = connOverride || localFolder;
+    if (!conn) return;
+    try {
+      const loaded = await loadFourCsvsFromFolder(
+        conn,
+        categoryConfig,
+        scanSettings.invertCsvSigns,
+        true
+      );
+      setFolderNeedsPermission(false);
+      folderReadyRef.current = true;
+      if (loaded.foundAnyFile) {
+        if (loaded.categoryConfig) setCategoryConfig(loaded.categoryConfig);
+        if (loaded.aliasConfig) setAliasConfig(loaded.aliasConfig);
+        if (loaded.mappingConfig) setMappingConfig(loaded.mappingConfig);
+        if (loaded.transactions) setRawTransactions(loaded.transactions);
+        if (loaded.importedFiles) setImportedFiles(loaded.importedFiles);
+        setFolderSyncStatus(
+          `Loaded ${loaded.loadedFiles.join(', ')} from "${conn.label}".`
+        );
+      } else {
+        setFolderSyncStatus(`No CSV files found in "${conn.label}" yet.`);
+      }
+    } catch (err) {
+      setFolderSyncStatus(
+        err instanceof Error ? err.message : 'Could not read from local data folder.'
+      );
+    }
+  };
+
+  const handleSaveToLocalFolder = async () => {
+    if (!localFolder) return;
+    try {
+      await saveFourCsvsToFolder(
+        localFolder,
+        {
+          transactions: categorizedTransactions,
+          categoryConfig,
+          aliasConfig,
+          mappingConfig,
+          excludePayments: scanSettings.excludePayments,
+        },
+        true
+      );
+      setFolderNeedsPermission(false);
+      folderReadyRef.current = true;
+      setFolderSyncStatus(`Saved all 4 CSV files to "${localFolder.label}".`);
+    } catch (err) {
+      setFolderSyncStatus(
+        err instanceof Error ? err.message : 'Could not write to local data folder.'
+      );
+    }
+  };
+
+  const handleDisconnectLocalFolder = async () => {
+    await disconnectLocalDataFolder();
+    folderReadyRef.current = false;
+    setLocalFolder(null);
+    setFolderNeedsPermission(false);
+    setFolderSyncStatus('Disconnected local data folder.');
+  };
 
   const annualSummaries = useMemo(
     () => computeAnnualSummaries(categorizedTransactions, scanSettings.excludePayments),
@@ -674,6 +1011,20 @@ export default function App() {
     );
   };
 
+  const handleClearManualCategorize = (txId: string) => {
+    setRawTransactions((prev) =>
+      prev.map((tx) =>
+        tx.id === txId
+          ? {
+              ...tx,
+              manualCategory: undefined,
+              manualSubcategory: undefined,
+            }
+          : tx
+      )
+    );
+  };
+
   const handleApplyStarterPresets = () => {
     handleBulkApplyAliases(SAMPLE_STARTER_ALIASES);
     handleBulkApplyMappings(SAMPLE_STARTER_MAPPINGS);
@@ -684,12 +1035,200 @@ export default function App() {
     setRawTransactions(demo.transactions);
     setImportedFiles(demo.files);
     setSelectedYear(2025);
+    setTxFilter({
+      year: 'ALL',
+      month: 'ALL',
+      category: 'ALL',
+      subcategory: 'ALL',
+      account: 'ALL',
+      search: '',
+    });
     setActiveSection('overview');
   };
 
   const handleClearAllData = () => {
     setRawTransactions([]);
     setImportedFiles([]);
+    setTxFilter({
+      year: 'ALL',
+      month: 'ALL',
+      category: 'ALL',
+      subcategory: 'ALL',
+      account: 'ALL',
+      search: '',
+    });
+  };
+
+  const handleFileNewConfirm = async () => {
+    setShowNewConfirmModal(false);
+    setFileMenuOpen(false);
+    folderReadyRef.current = false;
+
+    Object.values(STORAGE_KEYS).forEach((k) => {
+      try {
+        localStorage.removeItem(k);
+      } catch {
+        // Ignore
+      }
+    });
+    try {
+      localStorage.removeItem('ledgerspan_cycling_default_v1');
+    } catch {
+      // Ignore
+    }
+    await clearAllLocalPersistence();
+
+    let defaultCategories: CategoryConfig = FALLBACK_CATEGORIES;
+    try {
+      const res = await fetch('/categories.config.json');
+      if (res.ok) {
+        const data = (await res.json()) as CategoryConfig;
+        if (data && Array.isArray(data.categories) && data.categories.length > 0) {
+          defaultCategories = data;
+        }
+      }
+    } catch {
+      // Fallback to built-in default categories
+    }
+
+    setLocalFolder(null);
+    setFolderAutoSave(true);
+    setFolderNeedsPermission(false);
+    setFolderSyncStatus(null);
+    setRawTransactions([]);
+    setImportedFiles([]);
+    setAliasConfig({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      rules: [],
+    });
+    setMappingConfig({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      mappings: [],
+    });
+    setScanSettings(DEFAULT_SETTINGS);
+    setCategoryConfig(defaultCategories);
+    setSelectedYear(2025);
+    setGroupTransactions(false);
+    setTxFilter({
+      year: 'ALL',
+      month: 'ALL',
+      category: 'ALL',
+      subcategory: 'ALL',
+      account: 'ALL',
+      search: '',
+    });
+    setActiveSection('overview');
+  };
+
+  const handleSaveWorkspace = () => {
+    setFileMenuOpen(false);
+    setWorkspaceError(null);
+    const payload = {
+      format: 'spending-explorer-workspace',
+      version: 1,
+      savedAt: new Date().toISOString(),
+      selectedYear,
+      categoryConfig,
+      aliasConfig,
+      mappingConfig,
+      scanSettings,
+      transactions: rawTransactions,
+      importedFiles,
+    };
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(
+      JSON.stringify(payload, null, 2),
+      `spending-explorer-workspace-${dateStamp}.json`,
+      'application/json'
+    );
+  };
+
+  const handleOpenWorkspaceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setWorkspaceError(null);
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as {
+        format?: string;
+        selectedYear?: number;
+        categoryConfig?: CategoryConfig;
+        aliasConfig?: PayeeAliasConfig;
+        mappingConfig?: MappingConfig;
+        scanSettings?: Partial<ScanSettings>;
+        transactions?: Transaction[];
+        importedFiles?: ImportedFileRecord[];
+      };
+
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        (parsed.format !== 'spending-explorer-workspace' && !Array.isArray(parsed.transactions))
+      ) {
+        setWorkspaceError('Invalid workspace file. Please choose a Spending Explorer .json workspace file.');
+        return;
+      }
+
+      folderReadyRef.current = false;
+      await disconnectLocalDataFolder();
+      setLocalFolder(null);
+      setFolderNeedsPermission(false);
+      setFolderSyncStatus(null);
+
+      if (parsed.categoryConfig && Array.isArray(parsed.categoryConfig.categories)) {
+        setCategoryConfig(parsed.categoryConfig);
+      }
+      if (parsed.aliasConfig && Array.isArray(parsed.aliasConfig.rules)) {
+        setAliasConfig(parsed.aliasConfig);
+      }
+      if (parsed.mappingConfig && Array.isArray(parsed.mappingConfig.mappings)) {
+        setMappingConfig(parsed.mappingConfig);
+      }
+      if (parsed.scanSettings) {
+        setScanSettings({ ...DEFAULT_SETTINGS, ...parsed.scanSettings });
+      }
+      if (Array.isArray(parsed.transactions)) {
+        setRawTransactions(parsed.transactions);
+      }
+      if (Array.isArray(parsed.importedFiles)) {
+        setImportedFiles(parsed.importedFiles);
+      }
+      if (typeof parsed.selectedYear === 'number') {
+        setSelectedYear(parsed.selectedYear);
+      }
+
+      setGroupTransactions(false);
+      setTxFilter({
+        year: 'ALL',
+        month: 'ALL',
+        category: 'ALL',
+        subcategory: 'ALL',
+        account: 'ALL',
+        search: '',
+      });
+      setActiveSection('overview');
+    } catch {
+      setWorkspaceError('Could not read workspace file. Make sure it is valid JSON.');
+    }
+  };
+
+  const handleInspectTransactions = (nextFilter: TransactionFilterState) => {
+    setTxFilter(nextFilter);
+    setGroupTransactions(false);
+    setMappingMode('transactions');
+    setActiveSection('mapping');
+  };
+
+  const handleDeduplicateTransactions = () => {
+    const { cleaned, removedCount } = deduplicateExistingArchive(rawTransactions);
+    if (removedCount > 0) {
+      setRawTransactions(cleaned);
+    }
+    return removedCount;
   };
 
   const handleResetDefaultCategories = () => {
@@ -702,9 +1241,10 @@ export default function App() {
   const sectionTitles: Record<ActiveSection, string> = {
     overview: 'Annual Spending Overview',
     year: `${selectedYear} Category & Subcategory Analysis`,
-    mapping: 'Transaction Category Mapping',
-    scanner: 'Statement Directory Scanner',
-    config: 'Categories Config & Windows Runner',
+    mapping: 'Transactions & Category Mapping',
+    data: 'Import & Export',
+    categories: 'Categories & Subcategories',
+    'python-extractor': 'Python PDF Extractor',
     report: 'Output Report',
   };
 
@@ -717,6 +1257,14 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-slate-50 text-slate-900">
+      <input
+        ref={workspaceFileInputRef}
+        type="file"
+        accept=".json"
+        className="hidden"
+        onChange={handleOpenWorkspaceFile}
+      />
+
       <Sidebar
         activeSection={activeSection}
         onNavigate={setActiveSection}
@@ -726,21 +1274,89 @@ export default function App() {
       />
 
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Bar Contract: Breadcrumb on left, 1 Primary CTA on right */}
+        {/* Top Bar Contract: File menu + Breadcrumb on left, 1 Primary CTA on right */}
         <header className="no-print bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-6">
-          <div className="flex items-center gap-2 text-sm min-w-0">
-            <span className="text-slate-400 whitespace-nowrap shrink-0">Spending Explorer</span>
-            <span className="text-slate-300" aria-hidden="true">/</span>
-            <h1 className="font-semibold text-slate-900 truncate">
-              {sectionTitles[activeSection]}
-            </h1>
+          <div className="flex items-center gap-3 text-sm min-w-0">
+            <div ref={fileMenuRef} className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setFileMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={fileMenuOpen}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-md transition-colors"
+              >
+                <span>File</span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              </button>
+
+              {fileMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="File menu"
+                  className="absolute left-0 mt-1.5 w-60 bg-white border border-slate-200 rounded-md shadow-lg py-1 z-50"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setFileMenuOpen(false);
+                      setShowNewConfirmModal(true);
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between gap-3"
+                  >
+                    <span className="inline-flex items-center gap-2 font-medium text-slate-900">
+                      <FilePlus2 className="w-3.5 h-3.5 text-teal-700" />
+                      New
+                    </span>
+                    <span className="text-[11px] text-slate-400">Reset to default</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setFileMenuOpen(false);
+                      workspaceFileInputRef.current?.click();
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between gap-3"
+                  >
+                    <span className="inline-flex items-center gap-2 font-medium text-slate-900">
+                      <Upload className="w-3.5 h-3.5 text-slate-600" />
+                      Open Workspace...
+                    </span>
+                    <span className="text-[11px] text-slate-400">.json</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={handleSaveWorkspace}
+                    className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between gap-3"
+                  >
+                    <span className="inline-flex items-center gap-2 font-medium text-slate-900">
+                      <Save className="w-3.5 h-3.5 text-slate-600" />
+                      Save Workspace...
+                    </span>
+                    <span className="text-[11px] text-slate-400">.json</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <span className="text-slate-200 select-none" aria-hidden="true">|</span>
+
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-slate-400 whitespace-nowrap shrink-0">Spending Explorer</span>
+              <span className="text-slate-300" aria-hidden="true">/</span>
+              <h1 className="font-semibold text-slate-900 truncate">
+                {sectionTitles[activeSection]}
+              </h1>
+            </div>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
               onClick={() =>
-                setActiveSection(activeTransactions.length > 0 ? 'report' : 'scanner')
+                setActiveSection(activeTransactions.length > 0 ? 'report' : 'data')
               }
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md transition-colors whitespace-nowrap shrink-0"
             >
@@ -752,7 +1368,7 @@ export default function App() {
               ) : (
                 <>
                   <FolderOpen className="w-3.5 h-3.5" />
-                  Scan Statements
+                  Import Statements
                 </>
               )}
             </button>
@@ -761,6 +1377,18 @@ export default function App() {
 
         {/* Main Content Viewport */}
         <main className="flex-1 p-6 max-w-[1280px] w-full mx-auto">
+          {workspaceError && (
+            <div className="mb-4 px-4 py-2.5 bg-rose-50 border border-rose-200 rounded-md text-xs text-rose-800 flex items-center justify-between gap-3">
+              <span>{workspaceError}</span>
+              <button
+                type="button"
+                onClick={() => setWorkspaceError(null)}
+                className="font-medium underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {activeSection === 'overview' && (
             <>
               {activeTransactions.length === 0 ? (
@@ -781,9 +1409,9 @@ export default function App() {
                         </p>
                       </div>
                       <div>
-                        <div className="font-semibold text-slate-900">02. Normalize &amp; Map Payees</div>
+                        <div className="font-semibold text-slate-900">02. Alias &amp; Map Payees</div>
                         <p className="text-slate-500 mt-1">
-                          Normalize raw statement payees via <span className="font-mono">payee-aliases.csv</span>, then map each normalized payee to a category in <span className="font-mono">payee-mappings.csv</span>.
+                          Map raw payees to a Payee Alias via <span className="font-mono">payee-aliases.csv</span>, then map each payee to a category in <span className="font-mono">payee-mappings.csv</span>.
                         </p>
                       </div>
                       <div>
@@ -797,7 +1425,7 @@ export default function App() {
                     <div className="flex flex-wrap items-center gap-3 mt-8">
                       <button
                         type="button"
-                        onClick={() => setActiveSection('scanner')}
+                        onClick={() => setActiveSection('data')}
                         className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md transition-colors whitespace-nowrap shrink-0"
                       >
                         <FolderOpen className="w-4 h-4" />
@@ -806,10 +1434,10 @@ export default function App() {
 
                       <button
                         type="button"
-                        onClick={() => setActiveSection('config')}
+                        onClick={() => setActiveSection('python-extractor')}
                         className="px-4 py-2.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0"
                       >
-                        Get Python Local CLI
+                        Python PDF Extractor
                       </button>
 
                       <button
@@ -891,7 +1519,20 @@ export default function App() {
                         {unknownCount > 0 && (
                           <button
                             type="button"
-                            onClick={() => setActiveSection('mapping')}
+                            onClick={() => {
+                              setTxFilter({
+                                year: 'ALL',
+                                month: 'ALL',
+                                category: UNKNOWN_CATEGORY,
+                                subcategory: 'ALL',
+                                account: 'ALL',
+                                search: '',
+                                originSection: 'overview',
+                              });
+                              setGroupTransactions(true);
+                              setMappingMode('transactions');
+                              setActiveSection('mapping');
+                            }}
                             className="text-xs font-medium text-teal-700 hover:underline whitespace-nowrap"
                           >
                             Map Merchants
@@ -937,7 +1578,22 @@ export default function App() {
                         {selectedYearBreakdown.map((cat) => {
                           const isUnk = cat.category === UNKNOWN_CATEGORY;
                           return (
-                            <div key={cat.category} className="space-y-1">
+                            <button
+                              key={cat.category}
+                              type="button"
+                              onClick={() =>
+                                handleInspectTransactions({
+                                  year: selectedYear,
+                                  month: 'ALL',
+                                  category: cat.category,
+                                  subcategory: 'ALL',
+                                  account: 'ALL',
+                                  search: '',
+                                  originSection: 'overview',
+                                })
+                              }
+                              className="w-full text-left space-y-1 p-1.5 -mx-1.5 rounded hover:bg-slate-50 transition-colors"
+                            >
                               <div className="flex items-center justify-between text-xs">
                                 <span
                                   className={`font-medium ${
@@ -963,7 +1619,7 @@ export default function App() {
                                   }}
                                 />
                               </div>
-                            </div>
+                            </button>
                           );
                         })}
                       </div>
@@ -1041,7 +1697,21 @@ export default function App() {
               onManualCategorize={handleManualCategorize}
               onUpdateCategories={setCategoryConfig}
               onQuickMapNormalizedPayee={handleQuickMapNormalizedPayee}
-              onNavigateToMapping={() => setActiveSection('mapping')}
+              onNavigateToMapping={() => {
+                setTxFilter({
+                  year: selectedYear,
+                  month: 'ALL',
+                  category: UNKNOWN_CATEGORY,
+                  subcategory: 'ALL',
+                  account: 'ALL',
+                  search: '',
+                  originSection: 'year',
+                });
+                setGroupTransactions(true);
+                setMappingMode('transactions');
+                setActiveSection('mapping');
+              }}
+              onInspectTransactions={handleInspectTransactions}
             />
           )}
 
@@ -1052,7 +1722,20 @@ export default function App() {
               aliasConfig={aliasConfig}
               mappingConfig={mappingConfig}
               excludePayments={scanSettings.excludePayments}
-              invertCsvSigns={scanSettings.invertCsvSigns}
+              activeMode={mappingMode}
+              onChangeMode={setMappingMode}
+              groupTransactions={groupTransactions}
+              onToggleGroupTransactions={setGroupTransactions}
+              txFilter={txFilter}
+              onChangeTxFilter={setTxFilter}
+              onBackToOrigin={
+                txFilter.originSection
+                  ? () => setActiveSection(txFilter.originSection!)
+                  : undefined
+              }
+              onManualCategorize={handleManualCategorize}
+              onClearManualCategorize={handleClearManualCategorize}
+              onQuickMapNormalizedPayee={handleQuickMapNormalizedPayee}
               onAddAlias={handleAddAlias}
               onUpdateAlias={handleUpdateAlias}
               onDeleteAlias={handleDeleteAlias}
@@ -1075,41 +1758,67 @@ export default function App() {
                 }))
               }
               onUpdateCategories={setCategoryConfig}
+              onApplyStarterPresets={handleApplyStarterPresets}
+              onNavigateToData={() => setActiveSection('data')}
+            />
+          )}
+
+          {activeSection === 'data' && (
+            <DataSyncView
+              transactions={categorizedTransactions}
+              categoryConfig={categoryConfig}
+              aliasConfig={aliasConfig}
+              mappingConfig={mappingConfig}
+              excludePayments={scanSettings.excludePayments}
+              invertCsvSigns={scanSettings.invertCsvSigns}
+              onBulkApplyAliases={handleBulkApplyAliases}
+              onBulkApplyMappings={handleBulkApplyMappings}
+              onUpdateCategories={setCategoryConfig}
               onImportTransactionsCsv={(merged, newFiles) => {
                 setRawTransactions(merged);
                 setImportedFiles(newFiles);
               }}
               onApplyStarterPresets={handleApplyStarterPresets}
-            />
-          )}
-
-          {activeSection === 'scanner' && (
-            <StatementScanner
-              settings={scanSettings}
-              onUpdateSettings={setScanSettings}
-              files={importedFiles}
-              transactions={rawTransactions}
+              onSaveWorkspaceSnapshot={handleSaveWorkspace}
+              onOpenWorkspaceSnapshot={() => workspaceFileInputRef.current?.click()}
+              localFolderLabel={localFolder?.label || null}
+              folderAutoSave={folderAutoSave}
+              folderNeedsPermission={folderNeedsPermission}
+              folderSyncStatus={folderSyncStatus}
+              onConnectLocalFolder={handleConnectLocalFolder}
+              onLoadFromLocalFolder={() => handleLoadFromLocalFolder()}
+              onSaveToLocalFolder={handleSaveToLocalFolder}
+              onDisconnectLocalFolder={handleDisconnectLocalFolder}
+              onToggleFolderAutoSave={setFolderAutoSave}
+              scanSettings={scanSettings}
+              onUpdateScanSettings={setScanSettings}
+              importedFiles={importedFiles}
+              rawTransactions={rawTransactions}
               onImportComplete={(merged, newFiles, _msg, replaceExisting) => {
                 setRawTransactions(merged);
                 setImportedFiles((prev) =>
                   replaceExisting ? newFiles : [...newFiles, ...prev].slice(0, 500)
                 );
               }}
+              onDeduplicateTransactions={handleDeduplicateTransactions}
               onClearAllData={handleClearAllData}
               onLoadDemoArchive={handleLoadDemoArchive}
             />
           )}
 
-          {activeSection === 'config' && (
+          {activeSection === 'categories' && (
             <ConfigEditor
               categoryConfig={categoryConfig}
-              aliasConfig={aliasConfig}
-              mappingConfig={mappingConfig}
-              transactions={categorizedTransactions}
-              scanSettings={scanSettings}
-              focusYear={selectedYear}
               onUpdateCategories={setCategoryConfig}
               onResetDefaultCategories={handleResetDefaultCategories}
+            />
+          )}
+
+          {activeSection === 'python-extractor' && (
+            <PythonExtractorView
+              scanSettings={scanSettings}
+              focusYear={selectedYear}
+              onNavigateToImport={() => setActiveSection('data')}
             />
           )}
 
@@ -1124,6 +1833,51 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {showNewConfirmModal && (
+        <div
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="file-new-dialog-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-lg shadow-xl max-w-md w-full p-6 space-y-4">
+            <div>
+              <h2
+                id="file-new-dialog-title"
+                className="text-base font-semibold text-slate-900"
+              >
+                New Workspace (Reset to Default)
+              </h2>
+              <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                This will clear all locally saved transactions, scanned file history, payee alias rules, category mappings, and scan settings, and restore the default category list.
+              </p>
+              {localFolder && (
+                <p className="text-xs text-slate-600 mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-md leading-relaxed">
+                  Connected folder <span className="font-mono text-slate-800">{localFolder.label}</span> will be unlinked. Any CSV files already saved on disk in that folder will not be deleted or modified.
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNewConfirmModal(false)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleFileNewConfirm()}
+                className="px-3.5 py-2 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-md"
+              >
+                Reset to Default
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

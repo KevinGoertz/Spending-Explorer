@@ -1,6 +1,7 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   FileSpreadsheet,
+  Filter,
   FolderOpen,
   Trash2,
   UploadCloud,
@@ -12,6 +13,7 @@ import {
 } from '../types/finance';
 import { matchesScanPatterns } from '../utils/patternMatch';
 import {
+  deduplicateExistingArchive,
   deduplicateTransactions,
   parseCsvStatement,
   parseOfxStatement,
@@ -36,6 +38,7 @@ interface StatementScannerProps {
     summaryMessage: string,
     replaceExisting?: boolean
   ) => void;
+  onDeduplicateTransactions: () => number;
   onClearAllData: () => void;
   onLoadDemoArchive: () => void;
 }
@@ -51,6 +54,7 @@ export const StatementScanner: React.FC<StatementScannerProps> = ({
   files,
   transactions,
   onImportComplete,
+  onDeduplicateTransactions,
   onClearAllData,
   onLoadDemoArchive,
 }) => {
@@ -62,9 +66,24 @@ export const StatementScanner: React.FC<StatementScannerProps> = ({
   const [progressText, setProgressText] = useState('');
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [nativeRootPath, setNativeRootPath] = useState('');
+  const [replaceOnScan, setReplaceOnScan] = useState(false);
 
   const [newDirKeyword, setNewDirKeyword] = useState('');
   const isDesktop = isTauriDesktop();
+
+  const detectedDuplicatesCount = useMemo(
+    () => deduplicateExistingArchive(transactions).removedCount,
+    [transactions]
+  );
+
+  const handleRemoveDuplicates = () => {
+    const removed = onDeduplicateTransactions();
+    setStatusBanner(
+      removed > 0
+        ? `Removed ${removed.toLocaleString()} duplicate transaction${removed === 1 ? '' : 's'} from your archive.`
+        : 'No duplicate transactions found in your current archive.'
+    );
+  };
 
   const handleAddDirectoryKeyword = (e: React.FormEvent) => {
     e.preventDefault();
@@ -226,7 +245,8 @@ export const StatementScanner: React.FC<StatementScannerProps> = ({
     const hasCsvOrJsonExport = parsedRecords.some(
       (r) => r.status === 'parsed' && (r.type === 'csv' || r.type === 'json')
     );
-    const shouldReplace = hasCsvOrJsonExport && extractedBatch.length > 0;
+    const shouldReplace =
+      extractedBatch.length > 0 && (replaceOnScan || hasCsvOrJsonExport);
 
     const { merged, addedCount, duplicateCount } = deduplicateTransactions(
       shouldReplace ? [] : transactions,
@@ -382,15 +402,18 @@ export const StatementScanner: React.FC<StatementScannerProps> = ({
       }
 
       const parsedFilesCount = parsedRecords.filter((r) => r.status === 'parsed').length;
+      const shouldReplace = replaceOnScan && extractedBatch.length > 0;
       const { merged, addedCount, duplicateCount } = deduplicateTransactions(
-        transactions,
+        shouldReplace ? [] : transactions,
         extractedBatch
       );
-      const msg = `Scanned ${discovered.length} files (${parsedFilesCount} matched & parsed). Added ${addedCount.toLocaleString()} new transactions (${duplicateCount.toLocaleString()} duplicates skipped).`;
+      const msg = shouldReplace
+        ? `Replaced archive with ${addedCount.toLocaleString()} transactions from ${parsedFilesCount} matched file(s) (${duplicateCount.toLocaleString()} duplicates skipped).`
+        : `Scanned ${discovered.length} files (${parsedFilesCount} matched & parsed). Added ${addedCount.toLocaleString()} new transactions (${duplicateCount.toLocaleString()} duplicates skipped).`;
       setStatusBanner(msg);
       setProgressText('');
       setIsProcessing(false);
-      onImportComplete(merged, parsedRecords, msg, false);
+      onImportComplete(merged, parsedRecords, msg, shouldReplace);
     } catch (err) {
       setStatusBanner(
         err instanceof Error ? `Desktop scan failed: ${err.message}` : 'Desktop folder scan failed.'
@@ -493,6 +516,20 @@ export const StatementScanner: React.FC<StatementScannerProps> = ({
             </button>
             {transactions.length > 0 && (
               <>
+                <button
+                  type="button"
+                  onClick={handleRemoveDuplicates}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border whitespace-nowrap shrink-0 ${
+                    detectedDuplicatesCount > 0
+                      ? 'text-amber-800 bg-amber-50 hover:bg-amber-100 border-amber-300'
+                      : 'text-slate-700 bg-white hover:bg-slate-50 border-slate-300'
+                  }`}
+                >
+                  <Filter className="w-3.5 h-3.5" />
+                  {detectedDuplicatesCount > 0
+                    ? `Remove Duplicates (${detectedDuplicatesCount.toLocaleString()})`
+                    : 'Remove Duplicates'}
+                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -646,6 +683,16 @@ export const StatementScanner: React.FC<StatementScannerProps> = ({
                   />
                   Invert CSV sign convention
                 </label>
+
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={replaceOnScan}
+                    onChange={(e) => setReplaceOnScan(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                  />
+                  Replace existing transactions on folder scan
+                </label>
               </div>
             </div>
           </div>
@@ -763,7 +810,7 @@ export const StatementScanner: React.FC<StatementScannerProps> = ({
 
         {files.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md">
-            No files scanned yet. Choose a statement folder above or generate the Windows Network Drive script in Config.
+            No files scanned yet. Choose a statement folder above or use the Python PDF Extractor tab to generate <span className="font-mono">transactions.csv</span>.
           </div>
         ) : (
           <div className="overflow-x-auto max-h-[380px] overflow-y-auto border border-slate-200 rounded-md">

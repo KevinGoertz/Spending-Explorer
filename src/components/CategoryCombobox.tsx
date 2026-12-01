@@ -335,8 +335,9 @@ export const CategoryCombobox: React.FC<CategoryComboboxProps> = ({
               )}
             </div>
 
-            {(onRequestNewCategory || (onRequestNewSubcategory && !isUnk)) && (
-              <div className="border-t border-slate-200 bg-slate-50 px-2 py-1.5 flex flex-wrap gap-2">
+            {(onRequestNewCategory ||
+              (onRequestNewSubcategory && categoryConfig.categories.length > 0)) && (
+              <div className="border-t border-slate-200 bg-slate-50 px-2 py-1.5 flex flex-wrap gap-x-3 gap-y-1">
                 {onRequestNewCategory && (
                   <button
                     type="button"
@@ -350,23 +351,26 @@ export const CategoryCombobox: React.FC<CategoryComboboxProps> = ({
                     className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 hover:underline"
                   >
                     <Plus className="w-3 h-3" />
-                    New Category
+                    New Category &amp; Subcategory
                   </button>
                 )}
-                {onRequestNewSubcategory && !isUnk && (
+                {onRequestNewSubcategory && categoryConfig.categories.length > 0 && (
                   <button
                     type="button"
                     onMouseDown={(e) => {
                       e.preventDefault();
                       const typed = query.trim();
+                      const targetCat = !isUnk
+                        ? category
+                        : categoryConfig.categories[0]?.name || '';
                       setIsOpen(false);
                       setQuery('');
-                      onRequestNewSubcategory(category, typed || undefined);
+                      onRequestNewSubcategory(targetCat, typed || undefined);
                     }}
                     className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 hover:underline"
                   >
                     <Plus className="w-3 h-3" />
-                    New Subcategory in {category}
+                    {!isUnk ? `New Subcategory in ${category}` : 'New Subcategory'}
                   </button>
                 )}
               </div>

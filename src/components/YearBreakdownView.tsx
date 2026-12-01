@@ -12,6 +12,7 @@ import {
   AnnualSummary,
   CategorizedTransaction,
   CategoryConfig,
+  TransactionFilterState,
 } from '../types/finance';
 import {
   computeMonthlyBreakdown,
@@ -57,6 +58,7 @@ interface YearBreakdownViewProps {
     subcategory: string
   ) => void;
   onNavigateToMapping: () => void;
+  onInspectTransactions: (filter: TransactionFilterState) => void;
 }
 
 export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
@@ -70,6 +72,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
   onUpdateCategories,
   onQuickMapNormalizedPayee,
   onNavigateToMapping,
+  onInspectTransactions,
 }) => {
   const [selectedMonth, setSelectedMonth] = useState<number | 'ALL'>('ALL');
   const [expandedCategories, setExpandedCategories] = useState<Set<string>>(
@@ -86,6 +89,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
   const [inlineCatInput, setInlineCatInput] = useState('');
   const [inlineCatSubInput, setInlineCatSubInput] = useState('');
   const [inlineNewSubTxId, setInlineNewSubTxId] = useState<string | null>(null);
+  const [inlineSubTargetCat, setInlineSubTargetCat] = useState('');
   const [inlineSubInput, setInlineSubInput] = useState('');
 
   const years = useMemo(
@@ -262,20 +266,26 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
   };
 
   const handleSaveLedgerNewSubcategory = (txId: string, targetCatName: string) => {
+    const cleanCat = targetCatName.trim();
     const subName = inlineSubInput.trim();
+    if (!cleanCat || cleanCat.toLowerCase() === UNKNOWN_CATEGORY.toLowerCase()) return;
     if (!subName || subName.toLowerCase() === 'unknown') return;
 
     const { next } = mergeCategoriesIntoConfig(categoryConfig, [
-      { category: targetCatName, subcategory: subName },
+      { category: cleanCat, subcategory: subName },
     ]);
     onUpdateCategories(next);
 
-    const catObj = next.categories.find((c) => c.name === targetCatName);
+    const catObj = next.categories.find(
+      (c) => c.name.toLowerCase() === cleanCat.toLowerCase()
+    );
+    const canonicalCat = catObj?.name || cleanCat;
     const canonicalSub =
       catObj?.subcategories.find((s) => s.toLowerCase() === subName.toLowerCase()) || subName;
 
-    onManualCategorize(txId, targetCatName, canonicalSub);
+    onManualCategorize(txId, canonicalCat, canonicalSub);
     setInlineNewSubTxId(null);
+    setInlineSubTargetCat('');
     setInlineSubInput('');
   };
 
@@ -450,7 +460,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                   Spending by Category & Subcategory ({periodLabel})
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Click a category or subcategory row to filter the {periodLabel} transaction ledger.
+                  Click any category or subcategory to inspect all included transactions.
                 </p>
               </div>
               {(filterCategory !== 'ALL' || filterSubcategory !== 'ALL') && (
@@ -492,11 +502,25 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                     const isSelectedCat =
                       filterCategory === cat.category && filterSubcategory === 'ALL';
 
+                    const openCategoryTransactions = () => {
+                      onInspectTransactions({
+                        year: selectedYear,
+                        month: selectedMonth,
+                        category: cat.category,
+                        subcategory: 'ALL',
+                        account: 'ALL',
+                        search: '',
+                        originSection: 'year',
+                      });
+                    };
+
                     return (
                       <React.Fragment key={cat.category}>
                         <tr
-                          className={`border-b border-slate-100 transition-colors cursor-pointer ${
-                            isSelectedCat ? 'bg-teal-50/70' : 'bg-slate-50/60 hover:bg-slate-100/70'
+                          onClick={openCategoryTransactions}
+                          title={`View all ${cat.transactionCount} transactions in ${cat.category}`}
+                          className={`group border-b border-slate-100 transition-colors cursor-pointer ${
+                            isSelectedCat ? 'bg-teal-50/70' : 'bg-slate-50/60 hover:bg-teal-50/60'
                           }`}
                         >
                           <td className="py-2.5 pr-4">
@@ -516,20 +540,13 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                                   <ChevronRight className="w-4 h-4" />
                                 )}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setFilterCategory(
-                                    isSelectedCat ? 'ALL' : cat.category
-                                  );
-                                  setFilterSubcategory('ALL');
-                                }}
-                                className={`font-semibold text-left ${
+                              <span
+                                className={`font-semibold text-left group-hover:underline ${
                                   isUnknown ? 'text-amber-800' : 'text-slate-900'
                                 }`}
                               >
                                 {cat.category}
-                              </button>
+                              </span>
                             </div>
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono text-xs text-slate-600 tabular-nums">
@@ -565,20 +582,23 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                             return (
                               <tr
                                 key={`${cat.category}-${sub.subcategory}`}
-                                onClick={() => {
-                                  if (isSubSelected) {
-                                    setFilterCategory('ALL');
-                                    setFilterSubcategory('ALL');
-                                  } else {
-                                    setFilterCategory(cat.category);
-                                    setFilterSubcategory(sub.subcategory);
-                                  }
-                                }}
-                                className={`border-b border-slate-100 cursor-pointer transition-colors ${
-                                  isSubSelected ? 'bg-teal-50' : 'hover:bg-slate-50'
+                                onClick={() =>
+                                  onInspectTransactions({
+                                    year: selectedYear,
+                                    month: selectedMonth,
+                                    category: cat.category,
+                                    subcategory: sub.subcategory,
+                                    account: 'ALL',
+                                    search: '',
+                                    originSection: 'year',
+                                  })
+                                }
+                                title={`View all ${sub.transactionCount} transactions in ${cat.category} / ${sub.subcategory}`}
+                                className={`group border-b border-slate-100 cursor-pointer transition-colors ${
+                                  isSubSelected ? 'bg-teal-50' : 'hover:bg-teal-50/50'
                                 }`}
                               >
-                                <td className="py-2 pr-4 pl-9 text-slate-600 text-xs">
+                                <td className="py-2 pr-4 pl-9 text-slate-600 text-xs group-hover:text-teal-900 group-hover:underline">
                                   {sub.subcategory}
                                 </td>
                                 <td className="py-2 px-3 text-right font-mono text-xs text-slate-500 tabular-nums">
@@ -689,9 +709,21 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
             ) : (
               <div className="divide-y divide-slate-100">
                 {accountBreakdown.map((acct) => (
-                  <div
+                  <button
                     key={`${acct.label}-${acct.accountNumber}`}
-                    className="py-2 flex items-center justify-between gap-3"
+                    type="button"
+                    onClick={() =>
+                      onInspectTransactions({
+                        year: selectedYear,
+                        month: selectedMonth,
+                        category: 'ALL',
+                        subcategory: 'ALL',
+                        account: acct.label,
+                        search: '',
+                        originSection: 'year',
+                      })
+                    }
+                    className="w-full py-2 px-1.5 -mx-1.5 rounded flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-medium text-slate-900 truncate">
@@ -705,7 +737,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                     <div className="font-mono text-xs font-semibold text-slate-900 tabular-nums shrink-0">
                       {formatCurrency(acct.total)}
                     </div>
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
@@ -720,7 +752,22 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
             ) : (
               <div className="divide-y divide-slate-100">
                 {topMerchants.map((m) => (
-                  <div key={m.name} className="py-2 flex items-center justify-between gap-3">
+                  <button
+                    key={m.name}
+                    type="button"
+                    onClick={() =>
+                      onInspectTransactions({
+                        year: selectedYear,
+                        month: selectedMonth,
+                        category: 'ALL',
+                        subcategory: 'ALL',
+                        account: 'ALL',
+                        search: m.name,
+                        originSection: 'year',
+                      })
+                    }
+                    className="w-full py-2 px-1.5 -mx-1.5 rounded flex items-center justify-between gap-3 text-left hover:bg-slate-50 transition-colors"
+                  >
                     <div className="min-w-0">
                       <div className="text-xs font-medium text-slate-900 truncate">{m.name}</div>
                       <div className="text-[11px] text-slate-500 truncate">
@@ -730,7 +777,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                     <div className="font-mono text-xs font-semibold text-slate-900 tabular-nums shrink-0">
                       {formatCurrency(m.total)}
                     </div>
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
@@ -971,9 +1018,19 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                         </div>
                       ) : inlineNewSubTxId === tx.id ? (
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[11px] font-medium text-slate-600">
-                            {tx.category} /
-                          </span>
+                          <select
+                            aria-label="Select existing category for new subcategory"
+                            value={inlineSubTargetCat}
+                            onChange={(e) => setInlineSubTargetCat(e.target.value)}
+                            className="px-2 py-1 text-xs bg-white border border-slate-300 rounded max-w-[160px] focus:outline-none focus:ring-1 focus:ring-teal-600"
+                          >
+                            {categoryConfig.categories.map((c) => (
+                              <option key={c.id} value={c.name}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                          <span className="text-slate-400">/</span>
                           <input
                             type="text"
                             autoFocus
@@ -982,17 +1039,19 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') {
                                 e.preventDefault();
-                                handleSaveLedgerNewSubcategory(tx.id, tx.category);
+                                handleSaveLedgerNewSubcategory(tx.id, inlineSubTargetCat);
                               } else if (e.key === 'Escape') {
                                 setInlineNewSubTxId(null);
                               }
                             }}
                             placeholder="New subcategory..."
-                            className="px-2 py-1 text-xs bg-white border border-teal-500 rounded w-40 focus:outline-none"
+                            className="px-2 py-1 text-xs bg-white border border-teal-500 rounded w-36 focus:outline-none"
                           />
                           <button
                             type="button"
-                            onClick={() => handleSaveLedgerNewSubcategory(tx.id, tx.category)}
+                            onClick={() =>
+                              handleSaveLedgerNewSubcategory(tx.id, inlineSubTargetCat)
+                            }
                             className="px-2 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
                           >
                             Save
@@ -1018,9 +1077,13 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                             setInlineCatInput(typed || '');
                             setInlineCatSubInput('');
                           }}
-                          onRequestNewSubcategory={(_cat, typed) => {
+                          onRequestNewSubcategory={(cat, typed) => {
+                            const fallbackCat = categoryConfig.categories[0]?.name || '';
                             setInlineNewCatTxId(null);
                             setInlineNewSubTxId(tx.id);
+                            setInlineSubTargetCat(
+                              cat && cat !== UNKNOWN_CATEGORY ? cat : fallbackCat
+                            );
                             setInlineSubInput(typed || '');
                           }}
                         />
@@ -1041,7 +1104,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                             )
                           }
                           className="text-[11px] font-medium text-teal-700 hover:underline"
-                          title="Save this category mapping for all transactions with this normalized payee"
+                          title="Save this category mapping for all transactions with this Payee"
                         >
                           Map Payee
                         </button>

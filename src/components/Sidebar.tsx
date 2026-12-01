@@ -1,12 +1,13 @@
 import React from 'react';
 import {
+  ArrowLeftRight,
   BarChart3,
   CalendarRange,
   FileOutput,
-  FolderSearch,
+  FolderTree,
   MessageSquarePlus,
-  Settings,
   Tags,
+  Terminal,
 } from 'lucide-react';
 import { ActiveSection } from '../types/finance';
 import { PRODUCT_CONFIG } from '../config/product';
@@ -43,12 +44,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'mapping',
-      label: 'Category Mapping',
+      label: 'Transactions & Mapping',
       icon: Tags,
-      detail: unknownCount > 0 ? `${unknownCount} unk` : undefined,
+      detail: unknownCount > 0 ? `${unknownCount} unk` : totalTransactions > 0 ? totalTransactions.toLocaleString() : undefined,
     },
-    { id: 'scanner', label: 'Statement Scanner', icon: FolderSearch },
-    { id: 'config', label: isDesktop ? 'Categories & Settings' : 'Config & Windows CLI', icon: Settings },
+    { id: 'data', label: 'Import & Export', icon: ArrowLeftRight },
+    { id: 'categories', label: 'Categories', icon: FolderTree },
+    { id: 'python-extractor', label: 'Python PDF Extractor', icon: Terminal },
     { id: 'report', label: 'Output Report', icon: FileOutput },
   ];
 

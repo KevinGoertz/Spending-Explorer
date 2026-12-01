@@ -148,6 +148,19 @@ export type ActiveSection =
   | 'overview'
   | 'year'
   | 'mapping'
-  | 'scanner'
-  | 'config'
+  | 'data'
+  | 'categories'
+  | 'python-extractor'
   | 'report';
+
+export type MappingViewMode = 'transactions' | 'aliases';
+
+export interface TransactionFilterState {
+  year: number | 'ALL';
+  month: number | 'ALL';
+  category: string;
+  subcategory: string;
+  account: string;
+  search: string;
+  originSection?: ActiveSection;
+}
