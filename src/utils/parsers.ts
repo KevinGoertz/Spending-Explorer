@@ -5,7 +5,7 @@ import { Transaction } from '../types/finance';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
-const PAYMENT_KEYWORDS = [
+const PAYMENT_OR_TRANSFER_KEYWORDS = [
   'PAYMENT - THANK YOU',
   'PAYMENT THANK YOU',
   'PAYMENT FROM',
@@ -16,21 +16,68 @@ const PAYMENT_KEYWORDS = [
   'ELECTRONIC PAYMENT',
   'MOBILE PAYMENT',
   'CREDIT CARD PAYMENT',
+  'CARD PAYMENT',
+  'CREDIT CARD PMT',
   'PAYMENT RECEIVED',
   'THANK YOU FOR YOUR PAYMENT',
+  'PREAUTHORIZED PAYMENT',
+  'PRE-AUTHORIZED PAYMENT',
+  'PREAUTH PAYMENT',
+  'PAIEMENT MERCI',
+  'PAIEMENT RECU',
   'ACH PMT',
   'DIRECT DEBIT PAYMENT',
+  'BILL PAYMENT',
+  'BILL PMT',
+  'MB-CREDIT CARD',
+  'CREDIT CARD/LOC PAY',
+  'LOAN PAYMENT',
+  'MORTGAGE PAYMENT',
+  'LOC PAYMENT',
+  'LINE OF CREDIT PAYMENT',
   'VISA INFINITE CASH BACK',
   'CASH BACK SENT TO',
   'CREDITBALANCEREFUND',
   'CREDIT BALANCE REFUND',
   'CREDIT VOUCHER',
   'STATEMENT CREDIT',
+  'REWARD CREDIT',
+  'CASH BACK CREDIT',
+  'BANK TRANSFER',
+  'ACCOUNT TRANSFER',
+  'INTERNAL TRANSFER',
+  'ONLINE TRANSFER',
+  'MOBILE TRANSFER',
+  'FUNDS TRANSFER',
+  'WIRE TRANSFER',
+  'BALANCE TRANSFER',
+  'OVERDRAFT TRANSFER',
+  'INTERAC E-TRANSFER',
+  'E-TRANSFER',
+  'ETRANSFER',
+  'MB-TRANSFER',
+  'SAVINGS TRANSFER',
+  'CHECKING TRANSFER',
+  'CHEQUING TRANSFER',
+  'TFSA TRANSFER',
+  'RRSP TRANSFER',
 ];
 
-export function isLikelyPayment(description: string): boolean {
+const PAYMENT_OR_TRANSFER_PATTERNS = [
+  /\b(?:TRANSFER|TFR|XFER|TRF)\s+(?:TO|FROM)\b/i,
+  /\b(?:TO|FROM)\s+(?:CHEQ(?:U|I)NG|CHECKING|SAVINGS|LOC|LINE OF CREDIT|TFSA|RRSP|VISA|MASTERCARD|AMEX|CREDIT CARD)\b/i,
+  /\bE-?TRF\b/i,
+  /\bPAY\s+(?:VISA|MASTERCARD|AMEX|C\/C|CREDIT CARD)\b/i,
+];
+
+export function isLikelyPaymentOrTransfer(description: string): boolean {
   const upper = description.toUpperCase();
-  return PAYMENT_KEYWORDS.some((kw) => upper.includes(kw));
+  if (PAYMENT_OR_TRANSFER_KEYWORDS.some((kw) => upper.includes(kw))) return true;
+  return PAYMENT_OR_TRANSFER_PATTERNS.some((rx) => rx.test(description));
+}
+
+export function isLikelyPayment(description: string): boolean {
+  return isLikelyPaymentOrTransfer(description);
 }
 
 export function normalizeMerchantName(raw: string): string {
@@ -267,15 +314,12 @@ export async function parseCsvStatement(
     );
 
   const booleanCols = new Set(headers.filter((h) => /^is[A-Z_]/i.test(h)));
-  const paymentFlagCol = findCol(['IsPaymentOrCredit', 'IsPayment']);
+  const paymentFlagCol = findCol(['IsPaymentOrCredit', 'IsPayment', 'Excluded']);
   if (paymentFlagCol) booleanCols.add(paymentFlagCol);
-
-  const normMerchantCol = findCol(
-    ['NormalizedPayee', 'Normalized Payee', 'NormalizedMerchant', 'Normalized Merchant'],
-    booleanCols
-  );
-  const descExclude = new Set(booleanCols);
-  if (normMerchantCol) descExclude.add(normMerchantCol);
+  const includedFlagCol = !paymentFlagCol ? findCol(['Included', 'Include']) : undefined;
+  if (includedFlagCol) booleanCols.add(includedFlagCol);
+  const overriddenCol = findCol(['Overridden', 'IsOverridden', 'Is Overridden']);
+  if (overriddenCol) booleanCols.add(overriddenCol);
 
   const dateCol = findCol(
     ['Transaction Date', 'Trans. Date', 'Trans Date', 'Date', 'Post Date', 'Posted Date'],
@@ -284,7 +328,7 @@ export async function parseCsvStatement(
   const postDateCol = findCol(['Post Date', 'Posted Date'], booleanCols);
   const descCol = findCol(
     ['Payee', 'Description', 'Merchant', 'Original Description', 'Memo', 'Name'],
-    descExclude
+    booleanCols
   );
   const amountCol = findCol(['Amount', 'Transaction Amount'], booleanCols);
   const debitCol = findCol(['Debit', 'Debits', 'Charges', 'Withdrawal'], booleanCols);
@@ -355,15 +399,16 @@ export async function parseCsvStatement(
     const typeVal = typeCol ? (row[typeCol] || '').toUpperCase() : '';
     const explicitPaymentFlag = paymentFlagCol
       ? ['true', '1', 'yes'].includes((row[paymentFlagCol] || '').trim().toLowerCase())
+      : includedFlagCol
+      ? !['true', '1', 'yes'].includes((row[includedFlagCol] || '').trim().toLowerCase())
       : null;
 
     const isPayment =
       explicitPaymentFlag !== null
         ? explicitPaymentFlag
-        : isLikelyPayment(description) ||
+        : isLikelyPaymentOrTransfer(description) ||
           typeVal.includes('PAYMENT') ||
-          (amount < 0 && typeVal.includes('CREDIT')) ||
-          amount < 0;
+          typeVal.includes('TRANSFER');
 
     const cardName = (cardCol && row[cardCol]?.trim()) || defaultCard;
     const accountName = accountNameCol ? row[accountNameCol]?.trim() || undefined : undefined;
@@ -371,9 +416,12 @@ export async function parseCsvStatement(
     const postDateParsed = postDateCol ? parseFlexibleDate(row[postDateCol] || '') : null;
     const rawCat = categoryCol ? (row[categoryCol] || '').trim() : '';
     const rawSub = subcategoryCol ? (row[subcategoryCol] || '').trim() : '';
+    const rawOverridden = overriddenCol ? (row[overriddenCol] || '').trim().toLowerCase() : '';
     const rawMapSrc = mappingSourceCol ? (row[mappingSourceCol] || '').trim().toLowerCase() : '';
     const hasAssignedCategory = Boolean(rawCat && rawCat.toLowerCase() !== 'unknown');
-    const shouldPersistManual = mappingSourceCol
+    const shouldPersistManual = overriddenCol
+      ? ['true', '1', 'yes'].includes(rawOverridden)
+      : mappingSourceCol
       ? rawMapSrc === 'manual' && hasAssignedCategory
       : hasAssignedCategory;
 
@@ -384,8 +432,6 @@ export async function parseCsvStatement(
       month: parsedDate.month,
       postDate: postDateParsed?.iso,
       description,
-      normalizedMerchant:
-        (normMerchantCol && row[normMerchantCol]?.trim()) || description,
       amount,
       isPaymentOrCredit: isPayment,
       cardName,
@@ -393,8 +439,10 @@ export async function parseCsvStatement(
       accountNumber,
       sourceFile: (sourceFileCol && row[sourceFileCol]?.trim()) || fileName,
       sourcePath: (sourcePathCol && row[sourcePathCol]?.trim()) || relativePath,
-      manualCategory: shouldPersistManual ? rawCat : undefined,
-      manualSubcategory: shouldPersistManual ? rawSub || 'General' : undefined,
+      manualCategory: shouldPersistManual ? rawCat || 'Unknown' : undefined,
+      manualSubcategory: shouldPersistManual
+        ? rawSub || (rawCat && rawCat.toLowerCase() !== 'unknown' ? 'General' : 'Unknown')
+        : undefined,
     });
   });
 
@@ -613,7 +661,7 @@ export async function parsePdfStatement(
       return;
     }
 
-    const isPayment = inPaymentsSection || isLikelyPayment(cleanDesc) || amount < 0;
+    const isPayment = inPaymentsSection || isLikelyPaymentOrTransfer(cleanDesc);
     const postParsed = rawPostDate
       ? parseFlexibleDate(rawPostDate.replace(/\./g, ''), inferredYear, closingMonth)
       : null;
@@ -625,7 +673,6 @@ export async function parsePdfStatement(
       month: parsedDate.month,
       postDate: postParsed?.iso,
       description: cleanDesc,
-      normalizedMerchant: normalizeMerchantName(cleanDesc),
       amount,
       isPaymentOrCredit: isPayment,
       cardName,
@@ -663,14 +710,18 @@ export async function parsePdfStatement(
       }
     }
 
+    if (upper === 'PAYMENTS' || upper === 'PAYMENTS RECEIVED' || upper === 'CREDIT CARD PAYMENTS' || upper === 'PAIEMENTS') {
+      inPaymentsSection = true;
+      pendingTx = null;
+      return;
+    }
     if (
       upper.includes('PAYMENTS AND OTHER CREDITS') ||
       upper.includes('PAYMENTS & CREDITS') ||
-      upper.includes('PAYMENTS RECEIVED') ||
-      upper.includes('RETURNS AND OTHER CREDITS') ||
-      upper === 'PAYMENTS'
+      upper.includes('RETURNS AND OTHER CREDITS')
     ) {
-      inPaymentsSection = true;
+      // Mixed payments + merchant refunds section: classify each row by description
+      inPaymentsSection = false;
       pendingTx = null;
       return;
     }
@@ -749,6 +800,7 @@ export function parseOfxStatement(
       return m ? m[1].trim() : '';
     };
 
+    const trnType = getTag('TRNTYPE').toUpperCase();
     const dtRaw = getTag('DTPOSTED');
     const amtRaw = getTag('TRNAMT');
     const name = getTag('NAME') || getTag('MEMO');
@@ -775,9 +827,9 @@ export function parseOfxStatement(
       year,
       month,
       description,
-      normalizedMerchant: normalizeMerchantName(description),
       amount,
-      isPaymentOrCredit: isLikelyPayment(description) || amount < 0,
+      isPaymentOrCredit:
+        isLikelyPaymentOrTransfer(description) || trnType === 'XFER' || trnType === 'PAYMENT',
       cardName,
       sourceFile: fileName,
       sourcePath: relativePath,

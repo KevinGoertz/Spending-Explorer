@@ -1,10 +1,58 @@
 import {
   ImportedFileRecord,
-  PayeeAliasRule,
+  MappingConfig,
   PayeeCategoryMapping,
   Transaction,
 } from '../types/finance';
-import { normalizeMerchantName } from './parsers';
+
+/**
+ * Default starter pattern mappings shipped out of the box for common retailers
+ * and subscriptions. Users can edit, delete, or extend these at any time.
+ */
+export const DEFAULT_STARTER_MAPPINGS: Array<Omit<PayeeCategoryMapping, 'id'>> = [
+  { pattern: 'WALMART', matchType: 'contains', priority: 50, category: 'Food & Dining', subcategory: 'Groceries & Supermarkets' },
+  { pattern: 'WAL-MART', matchType: 'contains', priority: 50, category: 'Food & Dining', subcategory: 'Groceries & Supermarkets' },
+  { pattern: 'AMAZON', matchType: 'contains', priority: 50, category: 'Shopping & Retail', subcategory: 'General Merchandise' },
+  { pattern: 'AMZN', matchType: 'contains', priority: 50, category: 'Shopping & Retail', subcategory: 'General Merchandise' },
+  { pattern: 'APPLE.COM', matchType: 'contains', priority: 40, category: 'Entertainment & Subscriptions', subcategory: 'Streaming & Digital Media' },
+  { pattern: 'APPLE STORE', matchType: 'contains', priority: 40, category: 'Shopping & Retail', subcategory: 'Electronics & Software' },
+  { pattern: 'ITUNES', matchType: 'contains', priority: 50, category: 'Entertainment & Subscriptions', subcategory: 'Streaming & Digital Media' },
+  { pattern: 'GOOGLE', matchType: 'contains', priority: 50, category: 'Entertainment & Subscriptions', subcategory: 'Streaming & Digital Media' },
+  { pattern: 'SPOTIFY', matchType: 'contains', priority: 50, category: 'Entertainment & Subscriptions', subcategory: 'Streaming & Digital Media' },
+  { pattern: 'NETFLIX', matchType: 'contains', priority: 50, category: 'Entertainment & Subscriptions', subcategory: 'Streaming & Digital Media' },
+  { pattern: 'COSTCO GAS', matchType: 'contains', priority: 40, category: 'Transportation', subcategory: 'Gas & EV Charging' },
+  { pattern: 'COSTCO', matchType: 'contains', priority: 50, category: 'Food & Dining', subcategory: 'Groceries & Supermarkets' },
+  { pattern: 'TRADER JOE', matchType: 'contains', priority: 50, category: 'Food & Dining', subcategory: 'Groceries & Supermarkets' },
+  { pattern: 'WHOLE FOODS', matchType: 'contains', priority: 50, category: 'Food & Dining', subcategory: 'Groceries & Supermarkets' },
+  { pattern: 'TARGET', matchType: 'contains', priority: 50, category: 'Shopping & Retail', subcategory: 'Department Stores' },
+  { pattern: 'STARBUCKS', matchType: 'contains', priority: 50, category: 'Food & Dining', subcategory: 'Coffee, Bakery & Snacks' },
+  { pattern: 'CHIPOTLE', matchType: 'contains', priority: 50, category: 'Food & Dining', subcategory: 'Restaurants & Dining Out' },
+  { pattern: 'OLIVE GARDEN', matchType: 'contains', priority: 50, category: 'Food & Dining', subcategory: 'Restaurants & Dining Out' },
+  { pattern: 'CHEVRON', matchType: 'contains', priority: 50, category: 'Transportation', subcategory: 'Gas & EV Charging' },
+  { pattern: 'SHELL', matchType: 'contains', priority: 50, category: 'Transportation', subcategory: 'Gas & EV Charging' },
+  { pattern: 'HOME DEPOT', matchType: 'contains', priority: 50, category: 'Housing & Utilities', subcategory: 'Home Improvement & Hardware' },
+  { pattern: 'LOWES', matchType: 'contains', priority: 50, category: 'Housing & Utilities', subcategory: 'Home Improvement & Hardware' },
+  { pattern: 'UBER', matchType: 'contains', priority: 50, category: 'Transportation', subcategory: 'Rideshare & Taxi' },
+  { pattern: 'DELTA AIR', matchType: 'contains', priority: 50, category: 'Travel & Lodging', subcategory: 'Airlines & Flights' },
+  { pattern: 'AIRBNB', matchType: 'contains', priority: 50, category: 'Travel & Lodging', subcategory: 'Hotels & Vacation Rentals' },
+  { pattern: 'MARRIOTT', matchType: 'contains', priority: 50, category: 'Travel & Lodging', subcategory: 'Hotels & Vacation Rentals' },
+  { pattern: 'WALGREENS', matchType: 'contains', priority: 50, category: 'Health & Medical', subcategory: 'Pharmacy & Prescriptions' },
+  { pattern: 'CVS', matchType: 'contains', priority: 50, category: 'Health & Medical', subcategory: 'Pharmacy & Prescriptions' },
+  { pattern: 'COMCAST', matchType: 'contains', priority: 50, category: 'Housing & Utilities', subcategory: 'Internet, Phone & Cable' },
+  { pattern: 'VERIZON', matchType: 'contains', priority: 50, category: 'Housing & Utilities', subcategory: 'Internet, Phone & Cable' },
+];
+
+export function createDefaultMappingConfig(): MappingConfig {
+  const now = new Date().toISOString();
+  return {
+    version: 1,
+    updatedAt: now,
+    mappings: DEFAULT_STARTER_MAPPINGS.map((m, idx) => ({
+      ...m,
+      id: `starter_${idx + 1}_${m.pattern.toLowerCase().replace(/[^a-z0-9]+/g, '')}`,
+    })),
+  };
+}
 
 /**
  * Generates a realistic 20-year credit card statement dataset (2006–2026)
@@ -99,7 +147,6 @@ export function generateTwentyYearDemoArchive(): {
         year,
         month,
         description: chosen.desc,
-        normalizedMerchant: normalizeMerchantName(chosen.desc),
         amount,
         isPaymentOrCredit: false,
         cardName: chosen.card,
@@ -126,51 +173,3 @@ export function generateTwentyYearDemoArchive(): {
   transactions.sort((a, b) => b.date.localeCompare(a.date));
   return { transactions, files };
 }
-
-export const SAMPLE_STARTER_ALIASES: Omit<PayeeAliasRule, 'id'>[] = [
-  { pattern: 'TRADER JOE', matchType: 'contains', normalizedPayee: 'TRADER JOES', priority: 10 },
-  { pattern: 'WHOLE FOODS', matchType: 'contains', normalizedPayee: 'WHOLE FOODS', priority: 11 },
-  { pattern: 'COSTCO', matchType: 'contains', normalizedPayee: 'COSTCO WHOLESALE', priority: 12 },
-  { pattern: 'CHEVRON', matchType: 'contains', normalizedPayee: 'CHEVRON', priority: 20 },
-  { pattern: 'SHELL OIL', matchType: 'contains', normalizedPayee: 'SHELL', priority: 21 },
-  { pattern: 'HOME DEPOT', matchType: 'contains', normalizedPayee: 'HOME DEPOT', priority: 30 },
-  { pattern: 'LOWES', matchType: 'contains', normalizedPayee: 'LOWES', priority: 31 },
-  { pattern: 'STARBUCKS', matchType: 'contains', normalizedPayee: 'STARBUCKS', priority: 40 },
-  { pattern: 'CHIPOTLE', matchType: 'contains', normalizedPayee: 'CHIPOTLE', priority: 41 },
-  { pattern: 'OLIVE GARDEN', matchType: 'contains', normalizedPayee: 'OLIVE GARDEN', priority: 42 },
-  { pattern: 'DELTA AIR', matchType: 'contains', normalizedPayee: 'DELTA AIR LINES', priority: 50 },
-  { pattern: 'MARRIOTT', matchType: 'contains', normalizedPayee: 'MARRIOTT', priority: 51 },
-  { pattern: 'AIRBNB', matchType: 'contains', normalizedPayee: 'AIRBNB', priority: 52 },
-  { pattern: 'COMCAST', matchType: 'contains', normalizedPayee: 'COMCAST', priority: 60 },
-  { pattern: 'VERIZON', matchType: 'contains', normalizedPayee: 'VERIZON', priority: 61 },
-  { pattern: 'NETFLIX', matchType: 'contains', normalizedPayee: 'NETFLIX', priority: 70 },
-  { pattern: 'WALGREENS', matchType: 'contains', normalizedPayee: 'WALGREENS', priority: 80 },
-  { pattern: 'CVS', matchType: 'contains', normalizedPayee: 'CVS PHARMACY', priority: 81 },
-  { pattern: 'UBER', matchType: 'contains', normalizedPayee: 'UBER', priority: 90 },
-  { pattern: 'TARGET', matchType: 'contains', normalizedPayee: 'TARGET', priority: 100 },
-  { pattern: 'AMAZON', matchType: 'contains', normalizedPayee: 'AMAZON', priority: 110 },
-];
-
-export const SAMPLE_STARTER_MAPPINGS: Omit<PayeeCategoryMapping, 'id'>[] = [
-  { normalizedPayee: 'TRADER JOES', category: 'Food & Dining', subcategory: 'Groceries & Supermarkets' },
-  { normalizedPayee: 'WHOLE FOODS', category: 'Food & Dining', subcategory: 'Groceries & Supermarkets' },
-  { normalizedPayee: 'COSTCO WHOLESALE', category: 'Food & Dining', subcategory: 'Groceries & Supermarkets' },
-  { normalizedPayee: 'CHEVRON', category: 'Transportation', subcategory: 'Gas & EV Charging' },
-  { normalizedPayee: 'SHELL', category: 'Transportation', subcategory: 'Gas & EV Charging' },
-  { normalizedPayee: 'HOME DEPOT', category: 'Housing & Utilities', subcategory: 'Home Improvement & Hardware' },
-  { normalizedPayee: 'LOWES', category: 'Housing & Utilities', subcategory: 'Home Improvement & Hardware' },
-  { normalizedPayee: 'STARBUCKS', category: 'Food & Dining', subcategory: 'Coffee, Bakery & Snacks' },
-  { normalizedPayee: 'CHIPOTLE', category: 'Food & Dining', subcategory: 'Restaurants & Dining Out' },
-  { normalizedPayee: 'OLIVE GARDEN', category: 'Food & Dining', subcategory: 'Restaurants & Dining Out' },
-  { normalizedPayee: 'DELTA AIR LINES', category: 'Travel & Lodging', subcategory: 'Airlines & Flights' },
-  { normalizedPayee: 'MARRIOTT', category: 'Travel & Lodging', subcategory: 'Hotels & Vacation Rentals' },
-  { normalizedPayee: 'AIRBNB', category: 'Travel & Lodging', subcategory: 'Hotels & Vacation Rentals' },
-  { normalizedPayee: 'COMCAST', category: 'Housing & Utilities', subcategory: 'Internet, Phone & Cable' },
-  { normalizedPayee: 'VERIZON', category: 'Housing & Utilities', subcategory: 'Internet, Phone & Cable' },
-  { normalizedPayee: 'NETFLIX', category: 'Entertainment & Subscriptions', subcategory: 'Streaming & Digital Media' },
-  { normalizedPayee: 'WALGREENS', category: 'Health & Medical', subcategory: 'Pharmacy & Prescriptions' },
-  { normalizedPayee: 'CVS PHARMACY', category: 'Health & Medical', subcategory: 'Pharmacy & Prescriptions' },
-  { normalizedPayee: 'UBER', category: 'Transportation', subcategory: 'Rideshare & Taxi' },
-  { normalizedPayee: 'TARGET', category: 'Shopping & Retail', subcategory: 'Department Stores' },
-  { normalizedPayee: 'AMAZON', category: 'Shopping & Retail', subcategory: 'General Merchandise' },
-];

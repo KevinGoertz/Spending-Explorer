@@ -4,8 +4,7 @@ export interface Transaction {
   year: number;
   month: number; // 1-12
   postDate?: string;
-  description: string; // Raw payee directly from statement / transactions.csv
-  normalizedMerchant: string;
+  description: string; // Original payee directly from statement / transactions.csv
   amount: number; // Positive = charge/spend, Negative = refund/credit
   isPaymentOrCredit: boolean;
   cardName: string;
@@ -19,12 +18,12 @@ export interface Transaction {
 }
 
 export interface CategorizedTransaction extends Transaction {
-  aliasSource: 'alias' | 'raw';
-  matchedAliasId?: string;
   category: string;
   subcategory: string;
   mappingSource: 'manual' | 'rule' | 'unknown';
+  isOverridden: boolean;
   matchedRuleId?: string;
+  matchedPattern?: string;
 }
 
 export interface CategoryGroup {
@@ -41,28 +40,15 @@ export interface CategoryConfig {
 
 export type RuleMatchType = 'contains' | 'startsWith' | 'exact' | 'regex';
 
-/** Stage 1: Maps raw Payee (via pattern matching) -> Normalized Payee */
-export interface PayeeAliasRule {
+/** Single pattern mapping rule: Payee pattern -> Category & Subcategory */
+export interface PayeeCategoryMapping {
   id: string;
   pattern: string;
   matchType: RuleMatchType;
-  normalizedPayee: string;
   priority: number;
-  caseSensitive?: boolean;
-}
-
-export interface PayeeAliasConfig {
-  version: number;
-  updatedAt: string;
-  rules: PayeeAliasRule[];
-}
-
-/** Stage 2: Exact mapping from Normalized Payee -> Category & Subcategory */
-export interface PayeeCategoryMapping {
-  id: string;
-  normalizedPayee: string;
   category: string;
   subcategory: string;
+  caseSensitive?: boolean;
 }
 
 export interface MappingConfig {
@@ -119,29 +105,36 @@ export interface CategoryBreakdown {
   subcategories: SubcategoryBreakdown[];
 }
 
-export interface RawPayeeCluster {
-  rawPayee: string;
-  resolvedNormalizedPayee: string;
-  aliasSource: 'alias' | 'raw';
-  matchedAliasId?: string;
+export interface PayeeSpendSummary {
+  payee: string;
   totalSpend: number;
   transactionCount: number;
   firstYear: number;
   lastYear: number;
+  category: string;
+  subcategory: string;
+  matchedPattern?: string;
+  matchedRuleId?: string;
+  overriddenCount: number;
 }
 
-export interface MerchantCluster {
-  normalizedMerchant: string;
-  sampleDescriptions: string[];
+export interface MonthlyCategoryPoint {
+  key: string; // YYYY-MM
+  year: number;
+  month: number; // 1-12
+  label: string; // e.g. "Jan 2024"
+  shortLabel: string; // e.g. "Jan '24"
   totalSpend: number;
-  transactionCount: number;
-  yearsActive: number[];
-  firstYear: number;
-  lastYear: number;
-  cardNames: string[];
-  currentCategory?: string;
-  currentSubcategory?: string;
-  mappingSource?: 'manual' | 'rule' | 'unknown';
+  byCategory: Record<string, number>;
+}
+
+export interface MonthlyCategorySeries {
+  months: MonthlyCategoryPoint[];
+  categories: Array<{
+    category: string;
+    totalSpend: number;
+    monthlyAverage: number;
+  }>;
 }
 
 export type ActiveSection =
@@ -153,8 +146,6 @@ export type ActiveSection =
   | 'python-extractor'
   | 'report';
 
-export type MappingViewMode = 'transactions' | 'aliases';
-
 export interface TransactionFilterState {
   year: number | 'ALL';
   month: number | 'ALL';
@@ -162,5 +153,6 @@ export interface TransactionFilterState {
   subcategory: string;
   account: string;
   search: string;
+  inclusion?: 'all' | 'included' | 'excluded';
   originSection?: ActiveSection;
 }

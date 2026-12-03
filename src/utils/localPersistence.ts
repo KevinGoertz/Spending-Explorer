@@ -3,7 +3,7 @@
  * 1. IndexedDB storage (avoids 5 MB localStorage quota overflow on large transaction archives
  *    and persists FileSystemDirectoryHandle across sessions in Chrome/Edge).
  * 2. Local Data Folder sync (reads & auto-writes transactions.csv, categories.csv,
- *    payee-aliases.csv, and payee-mappings.csv to a real folder on disk via Tauri or
+ *    and payee-mappings.csv to a real folder on disk via Tauri or
  *    the browser File System Access API — never committed to Git).
  */
 
@@ -12,7 +12,6 @@ import {
   CategoryConfig,
   ImportedFileRecord,
   MappingConfig,
-  PayeeAliasConfig,
   ScanSettings,
   Transaction,
 } from '../types/finance';
@@ -26,10 +25,8 @@ import {
 } from './desktopBridge';
 import {
   buildCategoriesCsv,
-  buildPayeeAliasesCsv,
   buildPayeeMappingCsv,
   parseCategoriesFile,
-  parsePayeeAliasesFile,
   parsePayeeMappingFile,
 } from './payeeMappingFile';
 import { deduplicateTransactions, parseCsvStatement } from './parsers';
@@ -104,8 +101,7 @@ export async function idbDelete(key: string): Promise<void> {
 
 export const IDB_KEYS = {
   CATEGORIES: 'categories',
-  ALIASES: 'aliases',
-  MAPPINGS: 'mappings',
+  MAPPINGS: 'mappings_v3',
   TRANSACTIONS: 'transactions',
   FILES: 'files',
   SETTINGS: 'settings',
@@ -252,13 +248,12 @@ export interface LoadedFolderWorkspace {
   foundAnyFile: boolean;
   loadedFiles: string[];
   categoryConfig?: CategoryConfig;
-  aliasConfig?: PayeeAliasConfig;
   mappingConfig?: MappingConfig;
   transactions?: Transaction[];
   importedFiles?: ImportedFileRecord[];
 }
 
-export async function loadFourCsvsFromFolder(
+export async function loadCsvsFromFolder(
   conn: LocalFolderConnection,
   currentCategories: CategoryConfig,
   invertCsvSigns: boolean,
@@ -266,7 +261,6 @@ export async function loadFourCsvsFromFolder(
 ): Promise<LoadedFolderWorkspace> {
   const loadedFiles: string[] = [];
   let nextCategories: CategoryConfig | undefined;
-  let nextAliases: PayeeAliasConfig | undefined;
   let nextMappings: MappingConfig | undefined;
   let nextTransactions: Transaction[] | undefined;
   let nextImportedFiles: ImportedFileRecord[] | undefined;
@@ -280,25 +274,6 @@ export async function loadFourCsvsFromFolder(
     }
   }
 
-  const aliasText = await readFolderTextFile(conn, 'payee-aliases.csv', requestPermission);
-  if (aliasText !== null) {
-    const parsed = parsePayeeAliasesFile('payee-aliases.csv', aliasText);
-    if (!parsed.error) {
-      nextAliases = {
-        version: 1,
-        updatedAt: new Date().toISOString(),
-        rules: parsed.entries.map((e, idx) => ({
-          id: `alias_disk_${Date.now()}_${idx}`,
-          pattern: e.pattern,
-          matchType: e.matchType,
-          priority: e.priority,
-          normalizedPayee: e.normalizedPayee,
-        })),
-      };
-      loadedFiles.push('payee-aliases.csv');
-    }
-  }
-
   const mappingText = await readFolderTextFile(conn, 'payee-mappings.csv', requestPermission);
   if (mappingText !== null) {
     const parsed = parsePayeeMappingFile('payee-mappings.csv', mappingText);
@@ -308,7 +283,9 @@ export async function loadFourCsvsFromFolder(
         updatedAt: new Date().toISOString(),
         mappings: parsed.entries.map((e, idx) => ({
           id: `map_disk_${Date.now()}_${idx}`,
-          normalizedPayee: e.normalizedPayee,
+          pattern: e.pattern,
+          matchType: e.matchType,
+          priority: e.priority,
           category: e.category,
           subcategory: e.subcategory,
         })),
@@ -341,19 +318,17 @@ export async function loadFourCsvsFromFolder(
     foundAnyFile: loadedFiles.length > 0,
     loadedFiles,
     categoryConfig: nextCategories,
-    aliasConfig: nextAliases,
     mappingConfig: nextMappings,
     transactions: nextTransactions,
     importedFiles: nextImportedFiles,
   };
 }
 
-export async function saveFourCsvsToFolder(
+export async function saveCsvsToFolder(
   conn: LocalFolderConnection,
   params: {
     transactions: CategorizedTransaction[];
     categoryConfig: CategoryConfig;
-    aliasConfig: PayeeAliasConfig;
     mappingConfig: MappingConfig;
     excludePayments: boolean;
   },
@@ -363,12 +338,6 @@ export async function saveFourCsvsToFolder(
     conn,
     'categories.csv',
     buildCategoriesCsv(params.categoryConfig),
-    requestPermission
-  );
-  await writeFolderTextFile(
-    conn,
-    'payee-aliases.csv',
-    buildPayeeAliasesCsv(params.transactions, params.aliasConfig, params.excludePayments),
     requestPermission
   );
   await writeFolderTextFile(

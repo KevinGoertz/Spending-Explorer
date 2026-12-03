@@ -15,12 +15,13 @@ export function parsePatternList(raw: string): string[] {
 }
 
 function globToRegex(pattern: string): RegExp {
-  const normalized = pattern.replace(/\\/g, '/').trim();
-
-  if (normalized.toLowerCase().startsWith('regex:')) {
-    const body = normalized.slice(6).trim();
+  const trimmed = pattern.trim();
+  if (trimmed.toLowerCase().startsWith('regex:')) {
+    const body = trimmed.slice(6).trim();
     return new RegExp(body, 'i');
   }
+
+  const normalized = trimmed.replace(/\\/g, '/');
 
   // If pattern contains no slash, match against filename or anywhere in path
   const hasSlash = normalized.includes('/');

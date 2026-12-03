@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -9,25 +9,22 @@ import {
   Eye,
   EyeOff,
   Layers,
-  Pencil,
   RotateCcw,
   Search,
-  Trash2,
   X,
 } from 'lucide-react';
 import {
   CategorizedTransaction,
   CategoryConfig,
-  PayeeAliasConfig,
-  PayeeAliasRule,
+  MappingConfig,
+  PayeeCategoryMapping,
   RuleMatchType,
   TransactionFilterState,
 } from '../types/finance';
 import {
-  filterActiveSpending,
   formatCurrency,
   mergeCategoriesIntoConfig,
-  testAliasMatches,
+  testPatternMatches,
   UNKNOWN_CATEGORY,
   UNKNOWN_SUBCATEGORY,
 } from '../utils/categorizer';
@@ -66,8 +63,8 @@ type SortKey =
   | 'date-asc'
   | 'payee-asc'
   | 'payee-desc'
-  | 'alias-asc'
-  | 'alias-desc'
+  | 'pattern-asc'
+  | 'pattern-desc'
   | 'account-asc'
   | 'account-desc'
   | 'count-desc'
@@ -77,11 +74,24 @@ type SortKey =
   | 'amount-desc'
   | 'amount-asc';
 
+interface RowDraft {
+  scope: 'rule' | 'override';
+  pattern: string;
+  matchType: RuleMatchType;
+  category: string;
+  subcategory: string;
+}
+
 interface GroupedPayeeRow {
   key: string;
-  normalizedPayee: string;
+  matchedRuleId?: string;
+  matchedPattern: string;
   sampleDescription: string;
+  distinctPayeeCount: number;
   count: number;
+  includedCount: number;
+  excludedCount: number;
+  txIds: string[];
   totalSpend: number;
   firstDate: string;
   lastDate: string;
@@ -91,13 +101,13 @@ interface GroupedPayeeRow {
   category: string;
   subcategory: string;
   hasMixedCategories: boolean;
-  manualOverrideCount: number;
+  overriddenCount: number;
 }
 
 interface TransactionsViewProps {
   transactions: CategorizedTransaction[];
   categoryConfig: CategoryConfig;
-  aliasConfig: PayeeAliasConfig;
+  mappingConfig: MappingConfig;
   excludePayments: boolean;
   filter: TransactionFilterState;
   onChangeFilter: (next: TransactionFilterState) => void;
@@ -106,22 +116,17 @@ interface TransactionsViewProps {
   onBackToOrigin?: () => void;
   onManualCategorize: (txId: string, category: string, subcategory: string) => void;
   onClearManualCategorize?: (txId: string) => void;
+  onToggleIncludeTransaction?: (txId: string, included: boolean) => void;
+  onToggleIncludeTransactionsBulk?: (txIds: string[], included: boolean) => void;
   onUpdateCategories: (next: CategoryConfig) => void;
-  onQuickMapNormalizedPayee: (
-    normalizedPayee: string,
-    category: string,
-    subcategory: string
-  ) => void;
-  onBulkApplyAliases: (
-    entries: Array<{
-      pattern: string;
-      matchType: RuleMatchType;
-      priority: number;
-      normalizedPayee: string;
-    }>
-  ) => { added: number; updated: number; removed: number };
-  onUpdateAlias: (aliasId: string, updates: Partial<PayeeAliasRule>) => void;
-  onDeleteAlias: (aliasId: string) => void;
+  onSavePatternMapping: (params: {
+    existingRuleId?: string;
+    pattern: string;
+    matchType: RuleMatchType;
+    priority?: number;
+    category: string;
+    subcategory: string;
+  }) => { ruleId: string; clearedOverrides: number };
 }
 
 const PAGE_SIZE = 200;
@@ -129,7 +134,7 @@ const PAGE_SIZE = 200;
 export const TransactionsView: React.FC<TransactionsViewProps> = ({
   transactions,
   categoryConfig,
-  aliasConfig,
+  mappingConfig,
   excludePayments,
   filter,
   onChangeFilter,
@@ -138,16 +143,15 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   onBackToOrigin,
   onManualCategorize,
   onClearManualCategorize,
+  onToggleIncludeTransaction,
+  onToggleIncludeTransactionsBulk,
   onUpdateCategories,
-  onQuickMapNormalizedPayee,
-  onBulkApplyAliases,
-  onUpdateAlias,
-  onDeleteAlias,
+  onSavePatternMapping,
 }) => {
   const [sortBy, setSortBy] = useState<SortKey>('date-desc');
   const [page, setPage] = useState(1);
   const [showAllRows, setShowAllRows] = useState(false);
-  const [editScope, setEditScope] = useState<'transaction' | 'payee'>('transaction');
+  const [rowDrafts, setRowDrafts] = useState<Record<string, RowDraft>>({});
   const [showAccountColumn, setShowAccountColumn] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(SHOW_ACCOUNT_COL_KEY);
@@ -156,29 +160,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       return true;
     }
   });
-  const [lastEditNotice, setLastEditNotice] = useState<
-    | {
-        mode: 'transaction' | 'payee';
-        txId?: string;
-        normalizedPayee: string;
-        matchingCount: number;
-        category: string;
-        subcategory: string;
-      }
-    | {
-        mode: 'alias-save' | 'alias-remove';
-        pattern: string;
-        normalizedPayee: string;
-        matchingCount: number;
-      }
-    | null
-  >(null);
-
-  const [editingAliasTxId, setEditingAliasTxId] = useState<string | null>(null);
-  const [editingAliasText, setEditingAliasText] = useState('');
-  const [editingAliasPattern, setEditingAliasPattern] = useState('');
-  const [isPatternManuallyEdited, setIsPatternManuallyEdited] = useState(false);
-  const cancelAliasEditRef = useRef(false);
+  const [lastEditNotice, setLastEditNotice] = useState<string | null>(null);
 
   const [inlineNewCatRowId, setInlineNewCatRowId] = useState<string | null>(null);
   const [inlineCatInput, setInlineCatInput] = useState('');
@@ -202,7 +184,8 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     });
   };
 
-  // Reset pagination whenever filter, grouping, or sort changes
+  const inclusionFilter = filter.inclusion || 'all';
+
   useEffect(() => {
     setPage(1);
     setShowAllRows(false);
@@ -213,43 +196,52 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     filter.subcategory,
     filter.account,
     filter.search,
+    inclusionFilter,
     groupTransactions,
     sortBy,
   ]);
 
-  // Keep sort key valid when switching between grouped and ungrouped views
   useEffect(() => {
     if (!groupTransactions && (sortBy === 'count-desc' || sortBy === 'count-asc')) {
       setSortBy('date-desc');
-    } else if (groupTransactions && (sortBy === 'alias-asc' || sortBy === 'alias-desc')) {
-      setSortBy('payee-asc');
     }
   }, [groupTransactions, sortBy]);
 
-  const aliasRuleById = useMemo(() => {
-    const map = new Map<string, PayeeAliasRule>();
-    for (const rule of aliasConfig.rules) {
-      map.set(rule.id, rule);
+  const ruleById = useMemo(() => {
+    const map = new Map<string, PayeeCategoryMapping>();
+    for (const r of mappingConfig.mappings) {
+      map.set(r.id, r);
     }
     return map;
-  }, [aliasConfig.rules]);
+  }, [mappingConfig.mappings]);
 
-  const activeTransactions = useMemo(
-    () => filterActiveSpending(transactions, excludePayments),
-    [transactions, excludePayments]
-  );
+  const isTxIncluded = (tx: CategorizedTransaction) =>
+    !excludePayments || !tx.isPaymentOrCredit;
+
+  const { totalIncludedAll, totalExcludedAll } = useMemo(() => {
+    let included = 0;
+    let excluded = 0;
+    for (const tx of transactions) {
+      if (!excludePayments || !tx.isPaymentOrCredit) {
+        included += 1;
+      } else {
+        excluded += 1;
+      }
+    }
+    return { totalIncludedAll: included, totalExcludedAll: excluded };
+  }, [transactions, excludePayments]);
 
   const availableYears = useMemo(() => {
     const set = new Set<number>();
-    for (const tx of activeTransactions) {
+    for (const tx of transactions) {
       set.add(tx.year);
     }
     return Array.from(set).sort((a, b) => b - a);
-  }, [activeTransactions]);
+  }, [transactions]);
 
   const availableCategories = useMemo(() => {
     const names = new Set<string>(categoryConfig.categories.map((c) => c.name));
-    for (const tx of activeTransactions) {
+    for (const tx of transactions) {
       if (tx.category && tx.category !== UNKNOWN_CATEGORY) {
         names.add(tx.category);
       }
@@ -257,7 +249,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     const sorted = Array.from(names).sort((a, b) => a.localeCompare(b));
     sorted.push(UNKNOWN_CATEGORY);
     return sorted;
-  }, [categoryConfig.categories, activeTransactions]);
+  }, [categoryConfig.categories, transactions]);
 
   const availableSubcategories = useMemo(() => {
     if (filter.category === 'ALL') return [];
@@ -267,26 +259,32 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     if (cfgCat) {
       for (const s of cfgCat.subcategories) set.add(s);
     }
-    for (const tx of activeTransactions) {
+    for (const tx of transactions) {
       if (tx.category === filter.category && tx.subcategory) {
         set.add(tx.subcategory);
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [filter.category, categoryConfig.categories, activeTransactions]);
+  }, [filter.category, categoryConfig.categories, transactions]);
 
   const availableAccounts = useMemo(() => {
     const set = new Set<string>();
-    for (const tx of activeTransactions) {
+    for (const tx of transactions) {
       const acct = (tx.accountName || tx.cardName || '').trim();
       if (acct) set.add(acct);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [activeTransactions]);
+  }, [transactions]);
 
   const filteredTransactions = useMemo(() => {
     const q = filter.search.trim().toLowerCase();
-    return activeTransactions.filter((tx) => {
+    return transactions.filter((tx) => {
+      if (inclusionFilter === 'included' && excludePayments && tx.isPaymentOrCredit) {
+        return false;
+      }
+      if (inclusionFilter === 'excluded' && !tx.isPaymentOrCredit) {
+        return false;
+      }
       if (filter.year !== 'ALL' && tx.year !== filter.year) return false;
       if (filter.month !== 'ALL' && tx.month !== filter.month) return false;
       if (filter.category !== 'ALL' && tx.category !== filter.category) return false;
@@ -300,7 +298,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         const amtRounded = String(Math.round(tx.amount));
         const haystack = [
           tx.description,
-          tx.normalizedMerchant,
+          tx.matchedPattern || '',
           tx.cardName,
           tx.accountName || '',
           tx.accountNumber || '',
@@ -316,14 +314,14 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       }
       return true;
     });
-  }, [activeTransactions, filter]);
+  }, [transactions, filter, inclusionFilter, excludePayments]);
 
   const sortedTransactions = useMemo(() => {
     return [...filteredTransactions].sort((a, b) => {
       const rawA = a.description.trim();
       const rawB = b.description.trim();
-      const aliasA = a.aliasSource === 'alias' ? a.normalizedMerchant.trim() : '';
-      const aliasB = b.aliasSource === 'alias' ? b.normalizedMerchant.trim() : '';
+      const patA = a.matchedPattern || '';
+      const patB = b.matchedPattern || '';
       const acctA = (a.accountName || a.cardName || '').trim();
       const acctB = (b.accountName || b.cardName || '').trim();
       const catA = `${a.category} / ${a.subcategory}`;
@@ -336,16 +334,16 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
           return rawA.localeCompare(rawB, undefined, { sensitivity: 'base' }) || b.amount - a.amount;
         case 'payee-desc':
           return rawB.localeCompare(rawA, undefined, { sensitivity: 'base' }) || b.amount - a.amount;
-        case 'alias-asc':
-          if (Boolean(aliasA) !== Boolean(aliasB)) return aliasA ? -1 : 1;
+        case 'pattern-asc':
+          if (Boolean(patA) !== Boolean(patB)) return patA ? -1 : 1;
           return (
-            aliasA.localeCompare(aliasB, undefined, { sensitivity: 'base' }) ||
+            patA.localeCompare(patB, undefined, { sensitivity: 'base' }) ||
             rawA.localeCompare(rawB, undefined, { sensitivity: 'base' })
           );
-        case 'alias-desc':
-          if (Boolean(aliasA) !== Boolean(aliasB)) return aliasA ? -1 : 1;
+        case 'pattern-desc':
+          if (Boolean(patA) !== Boolean(patB)) return patA ? -1 : 1;
           return (
-            aliasB.localeCompare(aliasA, undefined, { sensitivity: 'base' }) ||
+            patB.localeCompare(patA, undefined, { sensitivity: 'base' }) ||
             rawA.localeCompare(rawB, undefined, { sensitivity: 'base' })
           );
         case 'account-asc':
@@ -373,9 +371,14 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     const map = new Map<
       string,
       {
-        normalizedPayee: string;
+        matchedRuleId?: string;
+        matchedPattern: string;
         sampleDescription: string;
+        distinctPayees: Set<string>;
         count: number;
+        includedCount: number;
+        excludedCount: number;
+        txIds: string[];
         totalSpend: number;
         firstDate: string;
         lastDate: string;
@@ -383,19 +386,25 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         lastYear: number;
         accounts: Set<string>;
         categoryCounts: Map<string, { category: string; subcategory: string; spend: number; fromRule: boolean }>;
-        manualOverrideCount: number;
+        overriddenCount: number;
       }
     >();
 
     for (const tx of filteredTransactions) {
-      const displayPayee = (tx.normalizedMerchant || tx.description).trim();
-      const key = displayPayee.toUpperCase();
+      const key = tx.matchedRuleId
+        ? `RULE:${tx.matchedRuleId}`
+        : `PAYEE:${tx.description.trim().toUpperCase()}`;
       let bucket = map.get(key);
       if (!bucket) {
         bucket = {
-          normalizedPayee: displayPayee,
-          sampleDescription: tx.description,
+          matchedRuleId: tx.matchedRuleId,
+          matchedPattern: tx.matchedPattern || '',
+          sampleDescription: tx.description.trim(),
+          distinctPayees: new Set<string>(),
           count: 0,
+          includedCount: 0,
+          excludedCount: 0,
+          txIds: [],
           totalSpend: 0,
           firstDate: tx.date,
           lastDate: tx.date,
@@ -403,13 +412,21 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
           lastYear: tx.year,
           accounts: new Set<string>(),
           categoryCounts: new Map(),
-          manualOverrideCount: 0,
+          overriddenCount: 0,
         };
         map.set(key, bucket);
       }
 
+      const included = !excludePayments || !tx.isPaymentOrCredit;
+      bucket.distinctPayees.add(tx.description.trim());
       bucket.count += 1;
-      bucket.totalSpend += tx.amount;
+      bucket.txIds.push(tx.id);
+      if (included) {
+        bucket.includedCount += 1;
+        bucket.totalSpend += tx.amount;
+      } else {
+        bucket.excludedCount += 1;
+      }
       if (tx.date < bucket.firstDate) bucket.firstDate = tx.date;
       if (tx.date > bucket.lastDate) bucket.lastDate = tx.date;
       if (tx.year < bucket.firstYear) bucket.firstYear = tx.year;
@@ -417,19 +434,20 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
 
       const acct = (tx.accountName || tx.cardName || '').trim();
       if (acct) bucket.accounts.add(acct);
-      if (tx.mappingSource === 'manual') bucket.manualOverrideCount += 1;
+      if (tx.isOverridden) bucket.overriddenCount += 1;
 
       const catKey = `${tx.category}\u0000${tx.subcategory}`;
       const existingCat = bucket.categoryCounts.get(catKey);
+      const contrib = Math.abs(tx.amount);
       if (existingCat) {
-        existingCat.spend += tx.amount;
-        if (tx.mappingSource === 'rule') existingCat.fromRule = true;
+        existingCat.spend += contrib;
+        if (!tx.isOverridden && tx.mappingSource === 'rule') existingCat.fromRule = true;
       } else {
         bucket.categoryCounts.set(catKey, {
           category: tx.category,
           subcategory: tx.subcategory,
-          spend: tx.amount,
-          fromRule: tx.mappingSource === 'rule',
+          spend: contrib,
+          fromRule: !tx.isOverridden && tx.mappingSource === 'rule',
         });
       }
     }
@@ -438,7 +456,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     for (const [key, b] of map.entries()) {
       const catChoices = Array.from(b.categoryCounts.values()).sort((a, c) => {
         if (a.fromRule !== c.fromRule) return a.fromRule ? -1 : 1;
-        return Math.abs(c.spend) - Math.abs(a.spend);
+        return c.spend - a.spend;
       });
       const primary = catChoices[0] || {
         category: UNKNOWN_CATEGORY,
@@ -447,9 +465,14 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       const acctList = Array.from(b.accounts).sort((a, c) => a.localeCompare(c));
       rows.push({
         key,
-        normalizedPayee: b.normalizedPayee,
+        matchedRuleId: b.matchedRuleId,
+        matchedPattern: b.matchedPattern,
         sampleDescription: b.sampleDescription,
+        distinctPayeeCount: b.distinctPayees.size,
         count: b.count,
+        includedCount: b.includedCount,
+        excludedCount: b.excludedCount,
+        txIds: b.txIds,
         totalSpend: b.totalSpend,
         firstDate: b.firstDate,
         lastDate: b.lastDate,
@@ -459,7 +482,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         category: primary.category,
         subcategory: primary.subcategory,
         hasMixedCategories: catChoices.length > 1,
-        manualOverrideCount: b.manualOverrideCount,
+        overriddenCount: b.overriddenCount,
       });
     }
 
@@ -471,13 +494,31 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
           return a.firstDate.localeCompare(b.firstDate) || b.totalSpend - a.totalSpend;
         case 'payee-asc':
           return (
-            a.normalizedPayee.localeCompare(b.normalizedPayee, undefined, {
+            a.sampleDescription.localeCompare(b.sampleDescription, undefined, {
               sensitivity: 'base',
             }) || b.totalSpend - a.totalSpend
           );
         case 'payee-desc':
           return (
-            b.normalizedPayee.localeCompare(a.normalizedPayee, undefined, {
+            b.sampleDescription.localeCompare(a.sampleDescription, undefined, {
+              sensitivity: 'base',
+            }) || b.totalSpend - a.totalSpend
+          );
+        case 'pattern-asc':
+          if (Boolean(a.matchedPattern) !== Boolean(b.matchedPattern)) {
+            return a.matchedPattern ? -1 : 1;
+          }
+          return (
+            a.matchedPattern.localeCompare(b.matchedPattern, undefined, {
+              sensitivity: 'base',
+            }) || b.totalSpend - a.totalSpend
+          );
+        case 'pattern-desc':
+          if (Boolean(a.matchedPattern) !== Boolean(b.matchedPattern)) {
+            return a.matchedPattern ? -1 : 1;
+          }
+          return (
+            b.matchedPattern.localeCompare(a.matchedPattern, undefined, {
               sensitivity: 'base',
             }) || b.totalSpend - a.totalSpend
           );
@@ -516,25 +557,33 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
           return b.lastDate.localeCompare(a.lastDate) || b.totalSpend - a.totalSpend;
       }
     });
-  }, [groupTransactions, filteredTransactions, sortBy]);
+  }, [groupTransactions, filteredTransactions, sortBy, excludePayments]);
 
   const summaryStats = useMemo(() => {
     let totalSpend = 0;
-    let maxTx = 0;
+    let maxTx: number | null = null;
+    let includedCount = 0;
+    let excludedCount = 0;
     const payees = new Set<string>();
     for (const tx of filteredTransactions) {
-      totalSpend += tx.amount;
-      if (tx.amount > maxTx) maxTx = tx.amount;
-      payees.add((tx.normalizedMerchant || tx.description).trim().toUpperCase());
+      payees.add(tx.description.trim().toUpperCase());
+      if (!excludePayments || !tx.isPaymentOrCredit) {
+        includedCount += 1;
+        totalSpend += tx.amount;
+        if (maxTx === null || tx.amount > maxTx) maxTx = tx.amount;
+      } else {
+        excludedCount += 1;
+      }
     }
     return {
       totalSpend,
-      count: filteredTransactions.length,
-      avg: filteredTransactions.length > 0 ? totalSpend / filteredTransactions.length : 0,
-      maxTx,
+      includedCount,
+      excludedCount,
+      avg: includedCount > 0 ? totalSpend / includedCount : 0,
+      maxTx: maxTx ?? 0,
       uniquePayees: payees.size,
     };
-  }, [filteredTransactions]);
+  }, [filteredTransactions, excludePayments]);
 
   const hasActiveFilter =
     filter.year !== 'ALL' ||
@@ -542,11 +591,10 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     filter.category !== 'ALL' ||
     filter.subcategory !== 'ALL' ||
     filter.account !== 'ALL' ||
+    inclusionFilter !== 'all' ||
     filter.search.trim().length > 0;
 
-  const activeRowTotal = groupTransactions
-    ? groupedPayees.length
-    : sortedTransactions.length;
+  const activeRowTotal = groupTransactions ? groupedPayees.length : sortedTransactions.length;
   const totalPages = Math.max(1, Math.ceil(activeRowTotal / PAGE_SIZE));
   const clampedPage = Math.min(page, totalPages);
 
@@ -591,7 +639,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   }, [filter]);
 
   const toggleColumnSort = (
-    col: 'date' | 'payee' | 'alias' | 'account' | 'count' | 'category' | 'amount'
+    col: 'date' | 'payee' | 'pattern' | 'account' | 'count' | 'category' | 'amount'
   ) => {
     setSortBy((prev) => {
       if (col === 'date') return prev === 'date-desc' ? 'date-asc' : 'date-desc';
@@ -602,191 +650,121 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   };
 
   const renderSortIcon = (
-    col: 'date' | 'payee' | 'alias' | 'account' | 'count' | 'category' | 'amount'
+    col: 'date' | 'payee' | 'pattern' | 'account' | 'count' | 'category' | 'amount'
   ) => {
     if (sortBy === `${col}-asc`) return <ArrowUp className="w-3 h-3 text-teal-700 shrink-0" />;
     if (sortBy === `${col}-desc`) return <ArrowDown className="w-3 h-3 text-teal-700 shrink-0" />;
     return <ArrowUpDown className="w-3 h-3 text-slate-400 shrink-0" />;
   };
 
-  const countMatchingPayeeTransactions = (normalizedPayee: string) => {
-    const targetUpper = normalizedPayee.trim().toUpperCase();
-    return activeTransactions.filter(
-      (t) => (t.normalizedMerchant || t.description).trim().toUpperCase() === targetUpper
-    ).length;
+  const getTxBaselineDraft = (tx: CategorizedTransaction): RowDraft => {
+    const rule = tx.matchedRuleId ? ruleById.get(tx.matchedRuleId) : undefined;
+    return {
+      scope: tx.isOverridden ? 'override' : 'rule',
+      pattern: rule?.pattern ?? '',
+      matchType: rule?.matchType ?? 'contains',
+      category: tx.category,
+      subcategory: tx.subcategory,
+    };
   };
 
-  const startEditingInlineAlias = (
-    tx: CategorizedTransaction,
-    matchedRule?: PayeeAliasRule
-  ) => {
-    cancelAliasEditRef.current = false;
-    setEditingAliasTxId(tx.id);
-    if (matchedRule) {
-      setEditingAliasText(tx.aliasSource === 'alias' ? tx.normalizedMerchant : '');
-      setEditingAliasPattern(matchedRule.pattern);
-      setIsPatternManuallyEdited(true);
-    } else {
-      setEditingAliasText('');
-      setEditingAliasPattern('');
-      setIsPatternManuallyEdited(false);
-    }
+  const getGroupBaselineDraft = (group: GroupedPayeeRow): RowDraft => {
+    const rule = group.matchedRuleId ? ruleById.get(group.matchedRuleId) : undefined;
+    return {
+      scope: 'rule',
+      pattern: rule?.pattern ?? '',
+      matchType: rule?.matchType ?? 'contains',
+      category: group.category,
+      subcategory: group.subcategory,
+    };
   };
 
-  const cancelInlineAliasEdit = () => {
-    cancelAliasEditRef.current = true;
-    setEditingAliasTxId(null);
-    setEditingAliasText('');
-    setEditingAliasPattern('');
-    setIsPatternManuallyEdited(false);
+  const updateRowDraft = (rowKey: string, baseline: RowDraft, patch: Partial<RowDraft>) => {
+    setRowDrafts((prev) => ({
+      ...prev,
+      [rowKey]: {
+        ...(prev[rowKey] || baseline),
+        ...patch,
+      },
+    }));
   };
 
-  const commitInlineAliasEdit = (
-    _tx: CategorizedTransaction,
-    matchedRule?: PayeeAliasRule
-  ) => {
-    if (cancelAliasEditRef.current) {
-      cancelAliasEditRef.current = false;
-      setEditingAliasTxId(null);
-      return;
-    }
-
-    const nextAlias = editingAliasText.trim();
-    const nextPattern = (
-      isPatternManuallyEdited ? editingAliasPattern : editingAliasText
-    ).trim() || nextAlias;
-
-    if (!nextAlias) {
-      setEditingAliasTxId(null);
-      return;
-    }
-
-    if (
-      matchedRule &&
-      nextAlias === matchedRule.normalizedPayee &&
-      nextPattern === matchedRule.pattern
-    ) {
-      setEditingAliasTxId(null);
-      return;
-    }
-
-    const matchType: RuleMatchType = matchedRule?.matchType || 'contains';
-    const matchingCount = activeTransactions.filter((t) =>
-      testAliasMatches(
-        {
-          pattern: nextPattern,
-          matchType,
-          caseSensitive: matchedRule?.caseSensitive,
-        },
-        t.description
-      )
-    ).length;
-
-    if (matchedRule) {
-      const existingOther = aliasConfig.rules.find(
-        (r) =>
-          r.id !== matchedRule.id &&
-          r.pattern.trim().toUpperCase() === nextPattern.toUpperCase() &&
-          r.matchType === matchedRule.matchType
-      );
-      if (existingOther) {
-        onUpdateAlias(existingOther.id, {
-          normalizedPayee: nextAlias,
-          pattern: nextPattern,
-        });
-        onDeleteAlias(matchedRule.id);
-      } else {
-        onUpdateAlias(matchedRule.id, {
-          normalizedPayee: nextAlias,
-          pattern: nextPattern,
-        });
-      }
-    } else {
-      onBulkApplyAliases([
-        {
-          pattern: nextPattern,
-          matchType: 'contains',
-          priority: 50,
-          normalizedPayee: nextAlias,
-        },
-      ]);
-    }
-
-    setLastEditNotice({
-      mode: 'alias-save',
-      pattern: nextPattern,
-      normalizedPayee: nextAlias,
-      matchingCount,
-    });
-    setEditingAliasTxId(null);
-  };
-
-  const handleDeleteInlineAlias = (matchedRule: PayeeAliasRule) => {
-    cancelAliasEditRef.current = true;
-    const matchingCount = activeTransactions.filter((t) =>
-      testAliasMatches(matchedRule, t.description)
-    ).length;
-    onDeleteAlias(matchedRule.id);
-    setEditingAliasTxId(null);
-    setLastEditNotice({
-      mode: 'alias-remove',
-      pattern: matchedRule.pattern,
-      normalizedPayee: matchedRule.normalizedPayee,
-      matchingCount,
+  const clearRowDraft = (rowKey: string) => {
+    setRowDrafts((prev) => {
+      if (!(rowKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[rowKey];
+      return next;
     });
   };
 
-  const applyRowCategorySelection = (
+  const handleApplyRow = (
+    rowKey: string,
     target:
-      | { kind: 'tx'; tx: CategorizedTransaction }
-      | { kind: 'group'; group: GroupedPayeeRow },
-    category: string,
-    subcategory: string
+      | { kind: 'tx'; tx: CategorizedTransaction; baseline: RowDraft }
+      | { kind: 'group'; group: GroupedPayeeRow; baseline: RowDraft }
   ) => {
-    if (target.kind === 'group') {
-      const matchingCount = countMatchingPayeeTransactions(target.group.normalizedPayee);
-      onQuickMapNormalizedPayee(target.group.normalizedPayee, category, subcategory);
-      setLastEditNotice({
-        mode: 'payee',
-        normalizedPayee: target.group.normalizedPayee,
-        matchingCount,
-        category,
-        subcategory,
-      });
+    const draft = rowDrafts[rowKey] || target.baseline;
+
+    if (draft.scope === 'override' && target.kind === 'tx') {
+      onManualCategorize(target.tx.id, draft.category, draft.subcategory);
+      clearRowDraft(rowKey);
+      setLastEditNotice(
+        `Overrode this transaction (${target.tx.description}) → ${draft.category} / ${draft.subcategory}.`
+      );
       return;
     }
 
-    const tx = target.tx;
-    const payee = (tx.normalizedMerchant || tx.description).trim();
-    const matchingCount = countMatchingPayeeTransactions(payee);
+    const pattern = draft.pattern.trim();
+    const category = draft.category.trim();
+    const subcategory = draft.subcategory.trim();
+    if (!pattern || !category || category === UNKNOWN_CATEGORY || !subcategory) return;
 
-    if (editScope === 'payee') {
-      onQuickMapNormalizedPayee(payee, category, subcategory);
-      setLastEditNotice({
-        mode: 'payee',
-        txId: tx.id,
-        normalizedPayee: payee,
-        matchingCount,
-        category,
-        subcategory,
-      });
-    } else {
-      onManualCategorize(tx.id, category, subcategory);
-      setLastEditNotice({
-        mode: 'transaction',
-        txId: tx.id,
-        normalizedPayee: payee,
-        matchingCount,
-        category,
-        subcategory,
-      });
-    }
+    const existingRuleId =
+      target.kind === 'tx' ? target.tx.matchedRuleId : target.group.matchedRuleId;
+    const matchCount = transactions.filter(
+      (t) =>
+        isTxIncluded(t) &&
+        testPatternMatches({ pattern, matchType: draft.matchType }, t.description)
+    ).length;
+
+    onSavePatternMapping({
+      existingRuleId,
+      pattern,
+      matchType: draft.matchType,
+      category,
+      subcategory,
+    });
+    clearRowDraft(rowKey);
+    setLastEditNotice(
+      `Applied mapping rule "${pattern}" → ${category} / ${subcategory} (${matchCount.toLocaleString()} included transaction${matchCount === 1 ? '' : 's'}).`
+    );
+  };
+
+  const handleResetFilters = () => {
+    onChangeFilter({
+      year: 'ALL',
+      month: 'ALL',
+      category: 'ALL',
+      subcategory: 'ALL',
+      account: 'ALL',
+      inclusion: 'all',
+      search: '',
+      originSection: undefined,
+    });
+  };
+
+  const handleDrillIntoGroup = (group: GroupedPayeeRow) => {
+    onChangeFilter({
+      ...filter,
+      search: group.matchedPattern || group.sampleDescription,
+    });
+    onToggleGroupTransactions(false);
   };
 
   const handleSaveInlineNewCategory = (
-    target:
-      | { kind: 'tx'; tx: CategorizedTransaction }
-      | { kind: 'group'; group: GroupedPayeeRow }
+    rowKey: string,
+    baseline: RowDraft
   ) => {
     const catName = inlineCatInput.trim();
     if (!catName || catName.toLowerCase() === UNKNOWN_CATEGORY.toLowerCase()) return;
@@ -806,16 +784,18 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       canonicalObj?.subcategories[0] ||
       subName;
 
-    applyRowCategorySelection(target, canonicalCat, canonicalSub);
+    updateRowDraft(rowKey, baseline, {
+      category: canonicalCat,
+      subcategory: canonicalSub,
+    });
     setInlineNewCatRowId(null);
     setInlineCatInput('');
     setInlineCatSubInput('');
   };
 
   const handleSaveInlineNewSubcategory = (
-    target:
-      | { kind: 'tx'; tx: CategorizedTransaction }
-      | { kind: 'group'; group: GroupedPayeeRow },
+    rowKey: string,
+    baseline: RowDraft,
     targetCatName: string
   ) => {
     const cleanCat = targetCatName.trim();
@@ -835,42 +815,22 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     const canonicalSub =
       catObj?.subcategories.find((s) => s.toLowerCase() === subName.toLowerCase()) || subName;
 
-    applyRowCategorySelection(target, canonicalCat, canonicalSub);
+    updateRowDraft(rowKey, baseline, {
+      category: canonicalCat,
+      subcategory: canonicalSub,
+    });
     setInlineNewSubRowId(null);
     setInlineSubTargetCat('');
     setInlineSubInput('');
   };
 
-  const handleResetFilters = () => {
-    onChangeFilter({
-      year: 'ALL',
-      month: 'ALL',
-      category: 'ALL',
-      subcategory: 'ALL',
-      account: 'ALL',
-      search: '',
-      originSection: undefined,
-    });
-  };
-
-  const handleDrillIntoPayee = (normalizedPayee: string) => {
-    onChangeFilter({
-      ...filter,
-      search: normalizedPayee,
-    });
-    onToggleGroupTransactions(false);
-  };
-
   const renderCategoryCell = (
-    rowId: string,
-    target:
-      | { kind: 'tx'; tx: CategorizedTransaction }
-      | { kind: 'group'; group: GroupedPayeeRow },
-    category: string,
-    subcategory: string,
+    rowKey: string,
+    baseline: RowDraft,
+    draft: RowDraft,
     labelSubject: string
   ) => {
-    if (inlineNewCatRowId === rowId) {
+    if (inlineNewCatRowId === rowKey) {
       return (
         <div className="flex flex-wrap items-center gap-1.5">
           <input
@@ -881,13 +841,13 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
-                handleSaveInlineNewCategory(target);
+                handleSaveInlineNewCategory(rowKey, baseline);
               } else if (e.key === 'Escape') {
                 setInlineNewCatRowId(null);
               }
             }}
             placeholder="New category..."
-            className="px-2 py-1 text-xs bg-white border border-teal-500 rounded w-36 focus:outline-none"
+            className="px-2 py-1 text-xs bg-white border border-teal-500 rounded w-32 focus:outline-none"
           />
           <input
             type="text"
@@ -896,17 +856,17 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
-                handleSaveInlineNewCategory(target);
+                handleSaveInlineNewCategory(rowKey, baseline);
               } else if (e.key === 'Escape') {
                 setInlineNewCatRowId(null);
               }
             }}
-            placeholder="Subcategory (General)"
-            className="px-2 py-1 text-xs bg-white border border-slate-300 rounded w-36 focus:outline-none"
+            placeholder="Subcategory"
+            className="px-2 py-1 text-xs bg-white border border-slate-300 rounded w-32 focus:outline-none"
           />
           <button
             type="button"
-            onClick={() => handleSaveInlineNewCategory(target)}
+            onClick={() => handleSaveInlineNewCategory(rowKey, baseline)}
             className="px-2 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
           >
             Save
@@ -922,14 +882,14 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       );
     }
 
-    if (inlineNewSubRowId === rowId) {
+    if (inlineNewSubRowId === rowKey) {
       return (
         <div className="flex flex-wrap items-center gap-1.5">
           <select
             aria-label="Select existing category for new subcategory"
             value={inlineSubTargetCat}
             onChange={(e) => setInlineSubTargetCat(e.target.value)}
-            className="px-2 py-1 text-xs bg-white border border-slate-300 rounded max-w-[160px] focus:outline-none focus:ring-1 focus:ring-teal-600"
+            className="px-2 py-1 text-xs bg-white border border-slate-300 rounded max-w-[140px] focus:outline-none focus:ring-1 focus:ring-teal-600"
           >
             {categoryConfig.categories.map((c) => (
               <option key={c.id} value={c.name}>
@@ -946,17 +906,17 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
-                handleSaveInlineNewSubcategory(target, inlineSubTargetCat);
+                handleSaveInlineNewSubcategory(rowKey, baseline, inlineSubTargetCat);
               } else if (e.key === 'Escape') {
                 setInlineNewSubRowId(null);
               }
             }}
             placeholder="New subcategory..."
-            className="px-2 py-1 text-xs bg-white border border-teal-500 rounded w-36 focus:outline-none"
+            className="px-2 py-1 text-xs bg-white border border-teal-500 rounded w-32 focus:outline-none"
           />
           <button
             type="button"
-            onClick={() => handleSaveInlineNewSubcategory(target, inlineSubTargetCat)}
+            onClick={() => handleSaveInlineNewSubcategory(rowKey, baseline, inlineSubTargetCat)}
             className="px-2 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
           >
             Save
@@ -975,20 +935,22 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
     return (
       <CategoryCombobox
         categoryConfig={categoryConfig}
-        category={category}
-        subcategory={subcategory}
+        category={draft.category}
+        subcategory={draft.subcategory}
         ariaLabel={`Category for ${labelSubject}`}
-        onChange={(cat, sub) => applyRowCategorySelection(target, cat, sub)}
+        onChange={(cat, sub) =>
+          updateRowDraft(rowKey, baseline, { category: cat, subcategory: sub })
+        }
         onRequestNewCategory={(typed) => {
           setInlineNewSubRowId(null);
-          setInlineNewCatRowId(rowId);
+          setInlineNewCatRowId(rowKey);
           setInlineCatInput(typed || '');
           setInlineCatSubInput('');
         }}
         onRequestNewSubcategory={(cat, typed) => {
           const fallbackCat = categoryConfig.categories[0]?.name || '';
           setInlineNewCatRowId(null);
-          setInlineNewSubRowId(rowId);
+          setInlineNewSubRowId(rowKey);
           setInlineSubTargetCat(cat && cat !== UNKNOWN_CATEGORY ? cat : fallbackCat);
           setInlineSubInput(typed || '');
         }}
@@ -1019,11 +981,31 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
             </div>
             <p className="text-xs text-slate-500 mt-1">
               Scope: <span className="font-medium text-slate-700">{activeScopeSummary}</span>
-              {excludePayments ? ' · Payments & credits excluded' : ' · Including payments & credits'}
+              {excludePayments
+                ? ' · Bill payments & transfers excluded from totals · Refunds reduce spend'
+                : ' · Including payments & transfers'}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-pressed={filter.category === UNKNOWN_CATEGORY}
+              onClick={() =>
+                onChangeFilter({
+                  ...filter,
+                  category: filter.category === UNKNOWN_CATEGORY ? 'ALL' : UNKNOWN_CATEGORY,
+                  subcategory: 'ALL',
+                })
+              }
+              className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                filter.category === UNKNOWN_CATEGORY
+                  ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {filter.category === UNKNOWN_CATEGORY ? 'Showing Unknown Only' : 'Unknown Only'}
+            </button>
             {hasActiveFilter && (
               <button
                 type="button"
@@ -1198,7 +1180,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                     search: e.target.value,
                   })
                 }
-                placeholder="Payee, file, amount..."
+                placeholder="Payee, pattern, amount..."
                 className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
               />
             </div>
@@ -1209,22 +1191,29 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       {/* Totals Verification KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs text-slate-500">Filtered Total</div>
+          <div className="text-xs text-slate-500">Filtered Spend Total</div>
           <div className="text-2xl font-semibold font-mono text-teal-800 tabular-nums mt-1">
             {formatCurrency(summaryStats.totalSpend)}
           </div>
           <div className="text-[11px] font-mono text-slate-500 mt-1 tabular-nums">
             Exact: {formatExactCurrency(summaryStats.totalSpend)}
+            {summaryStats.excludedCount > 0 && (
+              <span className="font-sans text-slate-400">
+                {' '}· {summaryStats.excludedCount.toLocaleString()} excluded omitted
+              </span>
+            )}
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="text-xs text-slate-500">Matching Transactions</div>
+          <div className="text-xs text-slate-500">Included in Spend</div>
           <div className="text-2xl font-semibold font-mono text-slate-900 tabular-nums mt-1">
-            {summaryStats.count.toLocaleString()}
+            {summaryStats.includedCount.toLocaleString()}
           </div>
           <div className="text-xs text-slate-500 mt-1 tabular-nums">
-            of {activeTransactions.length.toLocaleString()} active transactions
+            {summaryStats.excludedCount > 0
+              ? `+ ${summaryStats.excludedCount.toLocaleString()} excluded in view`
+              : `of ${totalIncludedAll.toLocaleString()} included transactions`}
           </div>
         </div>
 
@@ -1249,52 +1238,42 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         </div>
       </div>
 
-      {/* Unified Transactions & Payees Table */}
+      {/* Unified Transactions & Pattern Mapping Table */}
       <div className="bg-white border border-slate-200 rounded-lg p-6">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
             <h3 className="text-base font-semibold text-slate-900">
               {groupTransactions
-                ? `Grouped by Payee (${groupedPayees.length.toLocaleString()})`
+                ? `Grouped Payees & Rules (${groupedPayees.length.toLocaleString()})`
                 : `Transactions (${filteredTransactions.length.toLocaleString()})`}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              {groupTransactions
-                ? 'Aggregated by Payee (Raw Payee or matched Payee Alias). Selecting a category updates the payee mapping rule across all matching transactions.'
-                : 'Shows Raw Payee and any matched Payee Alias. Click any Payee Alias cell to add or edit an alias rule, or update categories inline.'}
+              Uncheck <strong>Include</strong> to exclude bill payments or bank transfers from spend totals. Refunds from merchants remain checked and reduce spend. Click <strong>Apply</strong> to save pattern rules.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {!groupTransactions && (
-              <div className="flex items-center gap-2 text-xs">
-                <span className="text-slate-500 whitespace-nowrap">Edits apply to:</span>
-                <div className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-md">
-                  <button
-                    type="button"
-                    onClick={() => setEditScope('transaction')}
-                    className={`px-2.5 py-1 rounded font-medium transition-colors whitespace-nowrap ${
-                      editScope === 'transaction'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    This Transaction
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditScope('payee')}
-                    className={`px-2.5 py-1 rounded font-medium transition-colors whitespace-nowrap ${
-                      editScope === 'payee'
-                        ? 'bg-teal-700 text-white shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Payee Mapping
-                  </button>
-                </div>
-              </div>
-            )}
+            <select
+              aria-label="Filter by spend inclusion"
+              value={inclusionFilter}
+              onChange={(e) =>
+                onChangeFilter({
+                  ...filter,
+                  inclusion: e.target.value as 'all' | 'included' | 'excluded',
+                })
+              }
+              className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-600"
+            >
+              <option value="all">
+                All ({transactions.length.toLocaleString()})
+              </option>
+              <option value="included">
+                Included in spend ({totalIncludedAll.toLocaleString()})
+              </option>
+              <option value="excluded">
+                Excluded ({totalExcludedAll.toLocaleString()})
+              </option>
+            </select>
 
             <button
               type="button"
@@ -1338,62 +1317,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
 
         {lastEditNotice && (
           <div className="mb-4 px-3.5 py-2.5 bg-teal-50 border border-teal-200 rounded-md flex flex-wrap items-center justify-between gap-3 text-xs text-teal-950">
-            <div className="flex flex-wrap items-center gap-2">
-              {lastEditNotice.mode === 'transaction' ? (
-                <>
-                  <span>
-                    Updated <strong>this transaction only</strong> (
-                    <span className="font-mono">{lastEditNotice.normalizedPayee}</span>) →{' '}
-                    <strong>
-                      {lastEditNotice.category} / {lastEditNotice.subcategory}
-                    </strong>
-                    .
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onQuickMapNormalizedPayee(
-                        lastEditNotice.normalizedPayee,
-                        lastEditNotice.category,
-                        lastEditNotice.subcategory
-                      );
-                      setLastEditNotice({
-                        ...lastEditNotice,
-                        mode: 'payee',
-                      });
-                    }}
-                    className="px-2.5 py-1 font-medium text-white bg-teal-700 hover:bg-teal-800 rounded whitespace-nowrap"
-                  >
-                    Update Mapping for all {lastEditNotice.matchingCount.toLocaleString()} &ldquo;
-                    {lastEditNotice.normalizedPayee}&rdquo; transactions
-                  </button>
-                </>
-              ) : lastEditNotice.mode === 'payee' ? (
-                <span>
-                  Updated payee mapping:{' '}
-                  <span className="font-mono font-medium">{lastEditNotice.normalizedPayee}</span> →{' '}
-                  <strong>
-                    {lastEditNotice.category} / {lastEditNotice.subcategory}
-                  </strong>{' '}
-                  ({lastEditNotice.matchingCount.toLocaleString()} matching transaction
-                  {lastEditNotice.matchingCount === 1 ? '' : 's'}).
-                </span>
-              ) : lastEditNotice.mode === 'alias-save' ? (
-                <span>
-                  Saved Payee Alias: Payee Search Pattern{' '}
-                  <span className="font-mono">&ldquo;{lastEditNotice.pattern}&rdquo;</span> →{' '}
-                  <strong className="font-medium">{lastEditNotice.normalizedPayee}</strong> (
-                  {lastEditNotice.matchingCount.toLocaleString()} matching transaction
-                  {lastEditNotice.matchingCount === 1 ? '' : 's'}).
-                </span>
-              ) : lastEditNotice.mode === 'alias-remove' ? (
-                <span>
-                  Removed Payee Alias: Payee Search Pattern{' '}
-                  <span className="font-mono">&ldquo;{lastEditNotice.pattern}&rdquo;</span> →{' '}
-                  {lastEditNotice.normalizedPayee}.
-                </span>
-              ) : null}
-            </div>
+            <span>{lastEditNotice}</span>
             <button
               type="button"
               onClick={() => setLastEditNotice(null)}
@@ -1426,6 +1350,12 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
               <table className="w-full text-xs border-collapse">
                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 z-10">
                   <tr>
+                    <th
+                      className="text-center font-medium py-2.5 px-2.5 whitespace-nowrap"
+                      title="Checked = included in spending totals; unchecked = excluded (e.g. bill payment or bank transfer)"
+                    >
+                      Include
+                    </th>
                     <th className="text-left font-medium py-2.5 px-3 whitespace-nowrap">
                       <button
                         type="button"
@@ -1442,22 +1372,20 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                         onClick={() => toggleColumnSort('payee')}
                         className="inline-flex items-center gap-1 hover:text-slate-900"
                       >
-                        <span>{groupTransactions ? 'Payee' : 'Raw Payee'}</span>
+                        <span>{groupTransactions ? 'Payee / Sample' : 'Payee'}</span>
                         {renderSortIcon('payee')}
                       </button>
                     </th>
-                    {!groupTransactions && (
-                      <th className="text-left font-medium py-2.5 px-3 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => toggleColumnSort('alias')}
-                          className="inline-flex items-center gap-1 hover:text-slate-900"
-                        >
-                          <span>Payee Alias</span>
-                          {renderSortIcon('alias')}
-                        </button>
-                      </th>
-                    )}
+                    <th className="text-left font-medium py-2.5 px-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => toggleColumnSort('pattern')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900"
+                      >
+                        <span>Pattern</span>
+                        {renderSortIcon('pattern')}
+                      </button>
+                    </th>
                     {showAccountColumn && (
                       <th className="text-left font-medium py-2.5 px-3 whitespace-nowrap">
                         <button
@@ -1503,13 +1431,52 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                       </button>
                     </th>
                     <th className="text-right font-medium py-2.5 px-3 whitespace-nowrap">
-                      Scope / Action
+                      Apply / Scope
                     </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {groupTransactions
                     ? displayedGroups.map((group) => {
+                        const rowKey = group.key;
+                        const baseline = getGroupBaselineDraft(group);
+                        const draft = rowDrafts[rowKey] || baseline;
+                        const isDirty = rowKey in rowDrafts;
+                        const cleanPattern = draft.pattern.trim();
+                        const hasValidCategory =
+                          Boolean(draft.category) &&
+                          draft.category !== UNKNOWN_CATEGORY &&
+                          Boolean(draft.subcategory.trim());
+                        const patternMatchesSample =
+                          cleanPattern.length > 0 &&
+                          testPatternMatches(
+                            { pattern: cleanPattern, matchType: draft.matchType },
+                            group.sampleDescription
+                          );
+                        const hasChangedFromBaseline =
+                          cleanPattern !== baseline.pattern.trim() ||
+                          draft.matchType !== baseline.matchType ||
+                          draft.category !== baseline.category ||
+                          draft.subcategory !== baseline.subcategory ||
+                          !group.matchedRuleId;
+                        const canApply =
+                          cleanPattern.length > 0 &&
+                          hasValidCategory &&
+                          patternMatchesSample &&
+                          hasChangedFromBaseline;
+
+                        const liveMatchCount =
+                          isDirty && cleanPattern.length > 0 && patternMatchesSample
+                            ? transactions.filter(
+                                (t) =>
+                                  isTxIncluded(t) &&
+                                  testPatternMatches(
+                                    { pattern: cleanPattern, matchType: draft.matchType },
+                                    t.description
+                                  )
+                              ).length
+                            : null;
+
                         const spanText =
                           group.firstYear === group.lastYear
                             ? String(group.firstYear)
@@ -1519,34 +1486,134 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                             ? group.firstDate
                             : `${group.firstDate} to ${group.lastDate}`;
 
+                        const allExcluded = excludePayments && group.includedCount === 0;
+                        const mixedInclusion =
+                          group.includedCount > 0 && group.excludedCount > 0;
+                        const isChecked = group.excludedCount === 0 && group.includedCount > 0;
+
                         return (
-                          <tr key={group.key} className="hover:bg-slate-50">
+                          <tr
+                            key={rowKey}
+                            className={`align-top ${
+                              allExcluded
+                                ? 'bg-slate-50/80 text-slate-400 hover:bg-slate-100/70'
+                                : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                ref={(el) => {
+                                  if (el) el.indeterminate = mixedInclusion;
+                                }}
+                                disabled={!onToggleIncludeTransactionsBulk}
+                                onChange={() =>
+                                  onToggleIncludeTransactionsBulk?.(
+                                    group.txIds,
+                                    group.excludedCount > 0
+                                  )
+                                }
+                                title={
+                                  isChecked
+                                    ? 'All transactions in group included — uncheck to exclude all'
+                                    : mixedInclusion
+                                    ? `${group.includedCount} included, ${group.excludedCount} excluded — check to include all`
+                                    : 'All transactions in group excluded — check to include in spend'
+                                }
+                                aria-label={`Include group ${group.sampleDescription} in spend totals`}
+                                className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600 cursor-pointer"
+                              />
+                            </td>
                             <td
-                              className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap tabular-nums"
+                              className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap tabular-nums"
                               title={spanTooltip}
                             >
                               {spanText}
                             </td>
-                            <td className="py-2 px-3 max-w-sm">
+                            <td className="py-2.5 px-3 max-w-[260px]">
                               <div
-                                className="font-medium text-slate-900 truncate"
-                                title={`Sample statement line: ${group.sampleDescription}`}
+                                className={`font-mono truncate ${
+                                  allExcluded ? 'text-slate-500' : 'text-slate-900'
+                                }`}
+                                title={group.sampleDescription}
                               >
-                                {group.normalizedPayee}
+                                {group.sampleDescription}
                               </div>
+                              {group.distinctPayeeCount > 1 && (
+                                <div className="text-[11px] text-slate-500 mt-0.5">
+                                  +{group.distinctPayeeCount - 1} other payee variant
+                                  {group.distinctPayeeCount - 1 === 1 ? '' : 's'}
+                                </div>
+                              )}
+                              {allExcluded ? (
+                                <div className="mt-1">
+                                  <span className="inline-block text-[10px] font-medium text-slate-600 bg-slate-200/80 px-1.5 py-0.5 rounded">
+                                    Excluded (Payment / Transfer)
+                                  </span>
+                                </div>
+                              ) : group.excludedCount > 0 ? (
+                                <div className="text-[10px] text-slate-500 mt-0.5">
+                                  {group.excludedCount} excluded tx omitted from total
+                                </div>
+                              ) : group.totalSpend < 0 ? (
+                                <div className="mt-1">
+                                  <span className="inline-block text-[10px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                    Net refund / credit (reduces spend)
+                                  </span>
+                                </div>
+                              ) : null}
+                            </td>
+                            <td className="py-2 px-3 min-w-[175px] max-w-[230px]">
+                              <input
+                                type="text"
+                                value={draft.pattern}
+                                onChange={(e) =>
+                                  updateRowDraft(rowKey, baseline, {
+                                    pattern: e.target.value,
+                                  })
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && canApply) {
+                                    e.preventDefault();
+                                    handleApplyRow(rowKey, { kind: 'group', group, baseline });
+                                  } else if (e.key === 'Escape' && isDirty) {
+                                    clearRowDraft(rowKey);
+                                  }
+                                }}
+                                placeholder="Enter pattern..."
+                                aria-label={`Pattern for ${group.sampleDescription}`}
+                                className={`w-full px-2 py-1 text-xs font-mono bg-white border rounded focus:outline-none focus:ring-2 focus:ring-teal-500 ${
+                                  cleanPattern.length > 0 && !patternMatchesSample
+                                    ? 'border-amber-400 text-amber-800'
+                                    : isDirty
+                                    ? 'border-teal-600 text-slate-900'
+                                    : 'border-slate-300 text-slate-900'
+                                }`}
+                              />
+                              {cleanPattern.length > 0 && !patternMatchesSample && (
+                                <div className="text-[10px] text-amber-700 mt-0.5">
+                                  Does not match sample payee
+                                </div>
+                              )}
+                              {liveMatchCount !== null && (
+                                <div className="text-[10px] text-teal-700 mt-0.5 tabular-nums">
+                                  Matches {liveMatchCount.toLocaleString()} tx
+                                </div>
+                              )}
                             </td>
                             {showAccountColumn && (
-                              <td className="py-2 px-3 text-slate-600 max-w-[200px]">
+                              <td className="py-2.5 px-3 text-slate-600 max-w-[180px]">
                                 <div className="truncate" title={group.accountSummary}>
                                   {group.accountSummary || '—'}
                                 </div>
                               </td>
                             )}
-                            <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                               <button
                                 type="button"
-                                onClick={() => handleDrillIntoPayee(group.normalizedPayee)}
-                                title={`Show ${group.count} individual transactions for ${group.normalizedPayee}`}
+                                onClick={() => handleDrillIntoGroup(group)}
+                                title={`Show ${group.count} individual transactions`}
                                 className="text-teal-700 hover:underline font-medium"
                               >
                                 {group.count.toLocaleString()}
@@ -1554,216 +1621,234 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                             </td>
                             <td className="py-2 px-3">
                               {renderCategoryCell(
-                                group.key,
-                                { kind: 'group', group },
-                                group.category,
-                                group.subcategory,
-                                group.normalizedPayee
+                                rowKey,
+                                baseline,
+                                draft,
+                                group.sampleDescription
+                              )}
+                              {group.overriddenCount > 0 && (
+                                <div className="text-[10px] text-amber-700 mt-0.5">
+                                  {group.overriddenCount} overridden tx in group
+                                </div>
                               )}
                             </td>
                             <td
-                              className={`py-2 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums ${
-                                group.category === UNKNOWN_CATEGORY
+                              className={`py-2.5 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums ${
+                                allExcluded
+                                  ? 'text-slate-400'
+                                  : group.totalSpend < 0
+                                  ? 'text-emerald-700'
+                                  : group.category === UNKNOWN_CATEGORY
                                   ? 'text-amber-800'
                                   : 'text-slate-900'
                               }`}
                             >
-                              {formatExactCurrency(group.totalSpend)}
+                              {allExcluded ? '$0.00' : formatExactCurrency(group.totalSpend)}
                             </td>
                             <td className="py-2 px-3 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-2">
-                                {group.hasMixedCategories ? (
-                                  <span
-                                    className="text-[11px] text-amber-700"
-                                    title={`${group.manualOverrideCount} manual transaction override(s) inside this payee group`}
-                                  >
-                                    Mixed ({group.manualOverrideCount} custom)
-                                  </span>
-                                ) : group.category === UNKNOWN_CATEGORY ? (
-                                  <span className="text-[11px] text-amber-700">Unmapped</span>
-                                ) : (
-                                  <span className="text-[11px] text-slate-400">Payee rule</span>
-                                )}
+                              <div className="inline-flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => handleDrillIntoPayee(group.normalizedPayee)}
-                                  className="text-[11px] font-medium text-teal-700 hover:underline"
+                                  disabled={!canApply}
+                                  onClick={() =>
+                                    handleApplyRow(rowKey, { kind: 'group', group, baseline })
+                                  }
+                                  title={
+                                    canApply
+                                      ? 'Save pattern mapping rule'
+                                      : 'Enter a matching Pattern and select a Category / Subcategory, then click Apply'
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:text-slate-400 rounded transition-colors"
                                 >
-                                  View Tx
+                                  <Check className="w-3 h-3" />
+                                  Apply
                                 </button>
+                                {isDirty && (
+                                  <button
+                                    type="button"
+                                    onClick={() => clearRowDraft(rowKey)}
+                                    className="p-1 text-slate-400 hover:text-slate-700 rounded"
+                                    title="Discard pending edits"
+                                    aria-label="Discard pending edits"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </div>
                             </td>
                           </tr>
                         );
                       })
                     : displayedTransactions.map((tx) => {
-                        const matchedRule = tx.matchedAliasId
-                          ? aliasRuleById.get(tx.matchedAliasId)
-                          : undefined;
-                        const aliasDisplay =
-                          tx.aliasSource === 'alias' ? tx.normalizedMerchant.trim() : '';
-                        const isEditingAlias = editingAliasTxId === tx.id;
-                        const draftPattern = (
-                          isPatternManuallyEdited ? editingAliasPattern : editingAliasText
-                        ).trim();
+                        const rowKey = tx.id;
+                        const baseline = getTxBaselineDraft(tx);
+                        const draft = rowDrafts[rowKey] || baseline;
+                        const isDirty = rowKey in rowDrafts;
+                        const isOverrideMode = draft.scope === 'override';
+                        const cleanPattern = draft.pattern.trim();
+                        const hasValidCategory =
+                          Boolean(draft.category) &&
+                          draft.category !== UNKNOWN_CATEGORY &&
+                          Boolean(draft.subcategory.trim());
                         const patternMatchesRow =
-                          isEditingAlias && draftPattern.length > 0
-                            ? testAliasMatches(
-                                {
-                                  pattern: draftPattern,
-                                  matchType: matchedRule?.matchType || 'contains',
-                                  caseSensitive: matchedRule?.caseSensitive,
-                                },
-                                tx.description
-                              )
-                            : true;
+                          isOverrideMode ||
+                          cleanPattern.length === 0 ||
+                          testPatternMatches(
+                            { pattern: cleanPattern, matchType: draft.matchType },
+                            tx.description
+                          );
+
+                        const hasRuleChanges =
+                          cleanPattern !== baseline.pattern.trim() ||
+                          draft.matchType !== baseline.matchType ||
+                          draft.category !== baseline.category ||
+                          draft.subcategory !== baseline.subcategory ||
+                          tx.isOverridden ||
+                          !tx.matchedRuleId;
+
+                        const hasOverrideChanges =
+                          draft.category !== tx.category ||
+                          draft.subcategory !== tx.subcategory ||
+                          !tx.isOverridden;
+
+                        const canApply = isOverrideMode
+                          ? hasOverrideChanges && Boolean(draft.category)
+                          : cleanPattern.length > 0 &&
+                            hasValidCategory &&
+                            patternMatchesRow &&
+                            hasRuleChanges;
+
+                        const liveMatchCount =
+                          !isOverrideMode &&
+                          isDirty &&
+                          cleanPattern.length > 0 &&
+                          patternMatchesRow
+                            ? transactions.filter(
+                                (t) =>
+                                  isTxIncluded(t) &&
+                                  testPatternMatches(
+                                    { pattern: cleanPattern, matchType: draft.matchType },
+                                    t.description
+                                  )
+                              ).length
+                            : null;
+
+                        const isChecked = !tx.isPaymentOrCredit;
+                        const isExcludedFromSpend = excludePayments && Boolean(tx.isPaymentOrCredit);
+                        const isIncludedRefund = !isExcludedFromSpend && tx.amount < 0;
 
                         return (
-                          <tr key={tx.id} className="hover:bg-slate-50">
-                            <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap tabular-nums">
+                          <tr
+                            key={rowKey}
+                            className={`align-top ${
+                              isExcludedFromSpend
+                                ? 'bg-slate-50/80 text-slate-400 hover:bg-slate-100/70'
+                                : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                disabled={!onToggleIncludeTransaction}
+                                onChange={(e) =>
+                                  onToggleIncludeTransaction?.(tx.id, e.target.checked)
+                                }
+                                title={
+                                  isChecked
+                                    ? 'Included in spend totals — uncheck to exclude (e.g. bill payment or bank transfer)'
+                                    : excludePayments
+                                    ? 'Excluded from spend totals — check to include'
+                                    : 'Marked as payment/transfer (global exclusion setting is off)'
+                                }
+                                aria-label={`Include ${tx.description} (${formatExactCurrency(tx.amount)}) in spend totals`}
+                                className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600 cursor-pointer"
+                              />
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap tabular-nums">
                               {tx.date}
                             </td>
-                            <td className="py-2 px-3 max-w-[260px]">
+                            <td className="py-2.5 px-3 max-w-[260px]">
                               <div
-                                className="font-mono text-slate-900 truncate"
+                                className={`font-mono truncate ${
+                                  isExcludedFromSpend ? 'text-slate-500' : 'text-slate-900'
+                                }`}
                                 title={tx.description}
                               >
                                 {tx.description}
                               </div>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                {isExcludedFromSpend && (
+                                  <span className="inline-block text-[10px] font-medium text-slate-600 bg-slate-200/80 px-1.5 py-0.5 rounded">
+                                    Excluded (Payment / Transfer)
+                                  </span>
+                                )}
+                                {!excludePayments && tx.isPaymentOrCredit && (
+                                  <span className="inline-block text-[10px] font-medium text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded">
+                                    Payment / Transfer (included by setting)
+                                  </span>
+                                )}
+                                {isIncludedRefund && (
+                                  <span className="inline-block text-[10px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                    Refund / credit (reduces spend)
+                                  </span>
+                                )}
+                                {tx.isOverridden && (
+                                  <span className="text-[10px] text-amber-700">
+                                    Overridden
+                                    {tx.matchedPattern ? ` (rule: ${tx.matchedPattern})` : ''}
+                                  </span>
+                                )}
+                              </div>
                             </td>
-                            <td className="py-2 px-3 min-w-[185px] max-w-[260px]">
-                              {isEditingAlias ? (
-                                <div
-                                  className="space-y-1"
-                                  onBlur={(e) => {
-                                    const nextFocus = e.relatedTarget as Node | null;
-                                    if (nextFocus && e.currentTarget.contains(nextFocus)) {
-                                      return;
-                                    }
-                                    commitInlineAliasEdit(tx, matchedRule);
-                                  }}
-                                >
-                                  <div className="flex items-center gap-1">
-                                    <input
-                                      type="text"
-                                      autoFocus
-                                      value={editingAliasText}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        setEditingAliasText(val);
-                                        if (!isPatternManuallyEdited) {
-                                          setEditingAliasPattern(val);
-                                        }
-                                      }}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter') {
-                                          e.preventDefault();
-                                          commitInlineAliasEdit(tx, matchedRule);
-                                        } else if (e.key === 'Escape') {
-                                          e.preventDefault();
-                                          cancelInlineAliasEdit();
-                                        }
-                                      }}
-                                      placeholder="Payee Alias..."
-                                      aria-label={`Payee Alias for ${tx.description}`}
-                                      className="w-full min-w-[110px] px-2 py-1 text-xs bg-white border border-teal-600 rounded focus:outline-none focus:ring-2 focus:ring-teal-500"
-                                    />
-                                    <button
-                                      type="button"
-                                      onMouseDown={(e) => e.preventDefault()}
-                                      onClick={() => commitInlineAliasEdit(tx, matchedRule)}
-                                      className="p-1 text-teal-700 hover:bg-teal-50 rounded shrink-0"
-                                      title="Save Payee Alias"
-                                      aria-label="Save Payee Alias"
-                                    >
-                                      <Check className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onMouseDown={(e) => e.preventDefault()}
-                                      onClick={cancelInlineAliasEdit}
-                                      className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded shrink-0"
-                                      title="Cancel editing"
-                                      aria-label="Cancel editing"
-                                    >
-                                      <X className="w-3.5 h-3.5" />
-                                    </button>
-                                    {matchedRule && (
-                                      <button
-                                        type="button"
-                                        onMouseDown={(e) => e.preventDefault()}
-                                        onClick={() => handleDeleteInlineAlias(matchedRule)}
-                                        className="p-1 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded shrink-0"
-                                        title={`Remove Payee Search Pattern "${matchedRule.pattern}"`}
-                                        aria-label="Remove Payee Alias"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                  </div>
-                                  <div className="flex items-center gap-1">
-                                    <span className="text-[10px] text-slate-400 shrink-0">
-                                      Pattern:
-                                    </span>
-                                    <input
-                                      type="text"
-                                      value={editingAliasPattern}
-                                      onChange={(e) => {
-                                        setIsPatternManuallyEdited(true);
-                                        setEditingAliasPattern(e.target.value);
-                                      }}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter') {
-                                          e.preventDefault();
-                                          commitInlineAliasEdit(tx, matchedRule);
-                                        } else if (e.key === 'Escape') {
-                                          e.preventDefault();
-                                          cancelInlineAliasEdit();
-                                        }
-                                      }}
-                                      placeholder="Payee Search Pattern..."
-                                      aria-label={`Payee Search Pattern for ${tx.description}`}
-                                      className={`w-full px-1.5 py-0.5 text-[11px] font-mono bg-slate-50 border rounded focus:outline-none focus:ring-1 focus:ring-teal-500 ${
-                                        patternMatchesRow
-                                          ? 'border-slate-300 text-slate-700'
-                                          : 'border-amber-400 text-amber-800'
-                                      }`}
-                                    />
-                                  </div>
-                                  {!patternMatchesRow && (
-                                    <div className="text-[10px] text-amber-700">
-                                      Payee Search Pattern does not match this Raw Payee.
-                                    </div>
-                                  )}
+                            <td className="py-2 px-3 min-w-[170px] max-w-[225px]">
+                              {isOverrideMode ? (
+                                <div className="px-2 py-1 text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded italic">
+                                  Single-tx override
                                 </div>
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => startEditingInlineAlias(tx, matchedRule)}
-                                  title={
-                                    aliasDisplay
-                                      ? `Payee Alias: ${aliasDisplay}${
-                                          matchedRule
-                                            ? `\nPayee Search Pattern: "${matchedRule.pattern}" (${matchedRule.matchType})`
-                                            : ''
-                                        }\nClick to edit`
-                                      : `Click to add a Payee Alias for "${tx.description}"`
-                                  }
-                                  className={`group w-full min-h-[28px] flex items-center justify-between gap-1.5 text-left px-2 py-1 -mx-1 rounded border transition-colors ${
-                                    aliasDisplay
-                                      ? 'border-transparent hover:border-slate-300 hover:bg-white text-slate-900 font-medium'
-                                      : 'border-transparent hover:border-dashed hover:border-slate-300 hover:bg-white'
-                                  }`}
-                                >
-                                  <span className="truncate">
-                                    {aliasDisplay || '\u00A0'}
-                                  </span>
-                                  <Pencil className="w-3 h-3 text-slate-400 opacity-0 group-hover:opacity-100 shrink-0 transition-opacity" />
-                                </button>
+                                <>
+                                  <input
+                                    type="text"
+                                    value={draft.pattern}
+                                    onChange={(e) =>
+                                      updateRowDraft(rowKey, baseline, {
+                                        pattern: e.target.value,
+                                      })
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' && canApply) {
+                                        e.preventDefault();
+                                        handleApplyRow(rowKey, { kind: 'tx', tx, baseline });
+                                      } else if (e.key === 'Escape' && isDirty) {
+                                        clearRowDraft(rowKey);
+                                      }
+                                    }}
+                                    placeholder="Enter pattern..."
+                                    aria-label={`Pattern for ${tx.description}`}
+                                    className={`w-full px-2 py-1 text-xs font-mono bg-white border rounded focus:outline-none focus:ring-2 focus:ring-teal-500 ${
+                                      cleanPattern.length > 0 && !patternMatchesRow
+                                        ? 'border-amber-400 text-amber-800'
+                                        : isDirty
+                                        ? 'border-teal-600 text-slate-900'
+                                        : 'border-slate-300 text-slate-900'
+                                    }`}
+                                  />
+                                  {cleanPattern.length > 0 && !patternMatchesRow && (
+                                    <div className="text-[10px] text-amber-700 mt-0.5">
+                                      Does not match payee
+                                    </div>
+                                  )}
+                                  {liveMatchCount !== null && (
+                                    <div className="text-[10px] text-teal-700 mt-0.5 tabular-nums">
+                                      Matches {liveMatchCount.toLocaleString()} tx
+                                    </div>
+                                  )}
+                                </>
                               )}
                             </td>
                             {showAccountColumn && (
-                              <td className="py-2 px-3 text-slate-600 max-w-[210px]">
+                              <td className="py-2.5 px-3 text-slate-600 max-w-[200px]">
                                 <div
                                   className="truncate font-medium text-slate-700"
                                   title={tx.accountName || tx.cardName}
@@ -1780,66 +1865,74 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                               </td>
                             )}
                             <td className="py-2 px-3">
-                              {renderCategoryCell(
-                                tx.id,
-                                { kind: 'tx', tx },
-                                tx.category,
-                                tx.subcategory,
-                                tx.description
-                              )}
+                              {renderCategoryCell(rowKey, baseline, draft, tx.description)}
                             </td>
-                            <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900 whitespace-nowrap tabular-nums">
+                            <td
+                              className={`py-2.5 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums ${
+                                isExcludedFromSpend
+                                  ? 'text-slate-400 line-through font-medium'
+                                  : isIncludedRefund
+                                  ? 'text-emerald-700'
+                                  : 'text-slate-900'
+                              }`}
+                            >
                               {formatExactCurrency(tx.amount)}
                             </td>
                             <td className="py-2 px-3 text-right whitespace-nowrap">
-                              {tx.mappingSource === 'manual' ? (
-                                <div className="inline-flex items-center gap-2">
-                                  <span className="text-[11px] text-slate-500">This tx</span>
-                                  {tx.category !== UNKNOWN_CATEGORY && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const payee = (
-                                          tx.normalizedMerchant || tx.description
-                                        ).trim();
-                                        const matchingCount =
-                                          countMatchingPayeeTransactions(payee);
-                                        onQuickMapNormalizedPayee(
-                                          payee,
-                                          tx.category,
-                                          tx.subcategory
-                                        );
-                                        setLastEditNotice({
-                                          mode: 'payee',
-                                          txId: tx.id,
-                                          normalizedPayee: payee,
-                                          matchingCount,
-                                          category: tx.category,
-                                          subcategory: tx.subcategory,
-                                        });
-                                      }}
-                                      className="px-2 py-0.5 text-[11px] font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors"
-                                      title="Save this category/subcategory to the payee mapping rule for all matching transactions"
-                                    >
-                                      Update Mapping
-                                    </button>
-                                  )}
-                                  {onClearManualCategorize && (
-                                    <button
-                                      type="button"
-                                      onClick={() => onClearManualCategorize(tx.id)}
-                                      className="text-[11px] text-slate-400 hover:text-rose-700 hover:underline"
-                                      title="Clear single-transaction override and revert to payee mapping"
-                                    >
-                                      Reset
-                                    </button>
-                                  )}
-                                </div>
-                              ) : tx.mappingSource === 'rule' ? (
-                                <span className="text-[11px] text-slate-400">Payee rule</span>
-                              ) : (
-                                <span className="text-[11px] text-amber-700">Unmapped</span>
-                              )}
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <select
+                                  aria-label={`Apply scope for ${tx.description}`}
+                                  value={draft.scope}
+                                  onChange={(e) =>
+                                    updateRowDraft(rowKey, baseline, {
+                                      scope: e.target.value as 'rule' | 'override',
+                                    })
+                                  }
+                                  className="px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded text-slate-700 focus:outline-none focus:ring-1 focus:ring-teal-600"
+                                >
+                                  <option value="rule">Rule</option>
+                                  <option value="override">Override tx</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={!canApply}
+                                  onClick={() =>
+                                    handleApplyRow(rowKey, { kind: 'tx', tx, baseline })
+                                  }
+                                  title={
+                                    isOverrideMode
+                                      ? 'Apply category override to this transaction only'
+                                      : canApply
+                                      ? 'Apply pattern mapping rule'
+                                      : 'Enter a matching Pattern and choose a Category / Subcategory first'
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:text-slate-400 rounded transition-colors"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  Apply
+                                </button>
+                                {isDirty && (
+                                  <button
+                                    type="button"
+                                    onClick={() => clearRowDraft(rowKey)}
+                                    className="p-1 text-slate-400 hover:text-slate-700 rounded"
+                                    title="Discard pending edits"
+                                    aria-label="Discard pending edits"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {tx.isOverridden && onClearManualCategorize && !isDirty && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onClearManualCategorize(tx.id)}
+                                    className="text-[11px] text-slate-500 hover:text-rose-700 hover:underline pl-1"
+                                    title="Clear transaction override and revert to rule"
+                                  >
+                                    Reset
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1853,13 +1946,13 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
                 <div className="tabular-nums">
                   {showAllRows
                     ? `Showing all ${activeRowTotal.toLocaleString()} ${
-                        groupTransactions ? 'payees' : 'transactions'
+                        groupTransactions ? 'groups' : 'transactions'
                       }`
                     : `Showing ${((clampedPage - 1) * PAGE_SIZE + 1).toLocaleString()}–${Math.min(
                         clampedPage * PAGE_SIZE,
                         activeRowTotal
                       ).toLocaleString()} of ${activeRowTotal.toLocaleString()} ${
-                        groupTransactions ? 'payees' : 'transactions'
+                        groupTransactions ? 'groups' : 'transactions'
                       }`}
                 </div>
                 <div className="flex items-center gap-2">

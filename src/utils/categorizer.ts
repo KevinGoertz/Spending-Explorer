@@ -3,29 +3,29 @@ import {
   CategorizedTransaction,
   CategoryBreakdown,
   CategoryConfig,
-  MerchantCluster,
-  PayeeAliasRule,
+  MonthlyCategoryPoint,
+  MonthlyCategorySeries,
   PayeeCategoryMapping,
-  RawPayeeCluster,
+  PayeeSpendSummary,
   Transaction,
 } from '../types/finance';
 
 export const UNKNOWN_CATEGORY = 'Unknown';
 export const UNKNOWN_SUBCATEGORY = 'Unknown';
 
-export function testAliasMatches(
-  alias: Pick<PayeeAliasRule, 'pattern' | 'matchType' | 'caseSensitive'>,
+export function testPatternMatches(
+  rule: Pick<PayeeCategoryMapping, 'pattern' | 'matchType' | 'caseSensitive'>,
   rawPayee: string
 ): boolean {
-  const pat = alias.pattern.trim();
+  const pat = rule.pattern.trim();
   if (!pat) return false;
 
   const target = rawPayee.trim();
   if (!target) return false;
 
-  if (alias.matchType === 'regex') {
+  if (rule.matchType === 'regex') {
     try {
-      const flags = alias.caseSensitive ? '' : 'i';
+      const flags = rule.caseSensitive ? '' : 'i';
       const rx = new RegExp(pat, flags);
       return rx.test(target);
     } catch {
@@ -33,9 +33,9 @@ export function testAliasMatches(
     }
   }
 
-  const needle = alias.caseSensitive ? pat : pat.toUpperCase();
-  const hay = alias.caseSensitive ? target : target.toUpperCase();
-  switch (alias.matchType) {
+  const needle = rule.caseSensitive ? pat : pat.toUpperCase();
+  const hay = rule.caseSensitive ? target : target.toUpperCase();
+  switch (rule.matchType) {
     case 'exact':
       return hay === needle;
     case 'startsWith':
@@ -46,51 +46,35 @@ export function testAliasMatches(
   }
 }
 
-export function resolveNormalizedPayee(
+export function sortMappingRules(mappings: PayeeCategoryMapping[]): PayeeCategoryMapping[] {
+  return [...mappings].sort(
+    (a, b) =>
+      a.priority - b.priority ||
+      b.pattern.length - a.pattern.length ||
+      a.pattern.localeCompare(b.pattern, undefined, { sensitivity: 'base' })
+  );
+}
+
+export function findMatchingMappingRule(
   rawPayee: string,
-  sortedAliases: PayeeAliasRule[]
-): {
-  normalizedPayee: string;
-  aliasSource: 'alias' | 'raw';
-  matchedAliasId?: string;
-} {
-  const trimmedRaw = rawPayee.trim();
-  for (const alias of sortedAliases) {
-    if (testAliasMatches(alias, trimmedRaw)) {
-      const target = alias.normalizedPayee.trim();
-      if (target) {
-        return {
-          normalizedPayee: target,
-          aliasSource: 'alias',
-          matchedAliasId: alias.id,
-        };
-      }
+  sortedMappings: PayeeCategoryMapping[]
+): PayeeCategoryMapping | undefined {
+  const trimmed = rawPayee.trim();
+  if (!trimmed) return undefined;
+  for (const rule of sortedMappings) {
+    if (testPatternMatches(rule, trimmed)) {
+      return rule;
     }
   }
-  return {
-    normalizedPayee: trimmedRaw,
-    aliasSource: 'raw',
-  };
+  return undefined;
 }
 
 export function categorizeTransactions(
   transactions: Transaction[],
-  aliases: PayeeAliasRule[],
   mappings: PayeeCategoryMapping[],
   categoryConfig: CategoryConfig
 ): CategorizedTransaction[] {
-  const sortedAliases = [...aliases].sort(
-    (a, b) => a.priority - b.priority || b.pattern.length - a.pattern.length
-  );
-
-  // Exact case-insensitive map: UPPER(NormalizedPayee) -> PayeeCategoryMapping
-  const mappingLookup = new Map<string, PayeeCategoryMapping>();
-  for (const m of mappings) {
-    const key = m.normalizedPayee.trim().toUpperCase();
-    if (key && !mappingLookup.has(key)) {
-      mappingLookup.set(key, m);
-    }
-  }
+  const sortedRules = sortMappingRules(mappings);
 
   // Build valid category/subcategory lookup so stale mappings don't orphan categories
   const validCategories = new Map<string, Set<string>>();
@@ -121,49 +105,43 @@ export function categorizeTransactions(
   };
 
   return transactions.map((tx) => {
-    const aliasResolved = resolveNormalizedPayee(tx.description, sortedAliases);
-    const normalizedMerchant = aliasResolved.normalizedPayee;
+    const matched = findMatchingMappingRule(tx.description, sortedRules);
 
     if (tx.manualCategory) {
       if (tx.manualCategory === UNKNOWN_CATEGORY) {
         return {
           ...tx,
-          normalizedMerchant,
-          aliasSource: aliasResolved.aliasSource,
-          matchedAliasId: aliasResolved.matchedAliasId,
           category: UNKNOWN_CATEGORY,
           subcategory: UNKNOWN_SUBCATEGORY,
           mappingSource: 'unknown',
+          isOverridden: true,
+          matchedRuleId: matched?.id,
+          matchedPattern: matched?.pattern,
         };
       }
       const resolved = resolveCategoryPair(tx.manualCategory, tx.manualSubcategory);
       return {
         ...tx,
-        normalizedMerchant,
-        aliasSource: aliasResolved.aliasSource,
-        matchedAliasId: aliasResolved.matchedAliasId,
         category: resolved.category,
         subcategory: resolved.subcategory,
         mappingSource: 'manual',
+        isOverridden: true,
+        matchedRuleId: matched?.id,
+        matchedPattern: matched?.pattern,
       };
     }
 
-    const matchedMapping = mappingLookup.get(normalizedMerchant.trim().toUpperCase());
-    if (matchedMapping) {
-      const resolved = resolveCategoryPair(
-        matchedMapping.category,
-        matchedMapping.subcategory
-      );
+    if (matched) {
+      const resolved = resolveCategoryPair(matched.category, matched.subcategory);
       if (resolved.valid) {
         return {
           ...tx,
-          normalizedMerchant,
-          aliasSource: aliasResolved.aliasSource,
-          matchedAliasId: aliasResolved.matchedAliasId,
           category: resolved.category,
           subcategory: resolved.subcategory,
           mappingSource: 'rule',
-          matchedRuleId: matchedMapping.id,
+          isOverridden: false,
+          matchedRuleId: matched.id,
+          matchedPattern: matched.pattern,
         };
       }
     }
@@ -171,12 +149,10 @@ export function categorizeTransactions(
     // Strict default: until mapped, everything maps to Unknown
     return {
       ...tx,
-      normalizedMerchant,
-      aliasSource: aliasResolved.aliasSource,
-      matchedAliasId: aliasResolved.matchedAliasId,
       category: UNKNOWN_CATEGORY,
       subcategory: UNKNOWN_SUBCATEGORY,
       mappingSource: 'unknown',
+      isOverridden: false,
     };
   });
 }
@@ -316,7 +292,7 @@ export function computeYearCategoryBreakdown(
     });
   }
 
-  // Sort highest spend first, keeping Unknown prominently visible (either sorted by spend or at bottom)
+  // Sort highest spend first, keeping Unknown at bottom
   return breakdowns.sort((a, b) => {
     if (a.category === UNKNOWN_CATEGORY && b.category !== UNKNOWN_CATEGORY) return 1;
     if (b.category === UNKNOWN_CATEGORY && a.category !== UNKNOWN_CATEGORY) return -1;
@@ -350,158 +326,177 @@ export function computeMonthlyBreakdown(
   return totals;
 }
 
-function aggregateMerchantClusters(
-  list: CategorizedTransaction[]
-): MerchantCluster[] {
-  const map = new Map<
-    string,
-    {
-      samples: Set<string>;
-      totalSpend: number;
-      count: number;
-      years: Set<number>;
-      cards: Set<string>;
-      catCounts: Map<string, number>;
-      sourceCounts: Map<'manual' | 'rule' | 'unknown', number>;
-    }
-  >();
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-  for (const tx of list) {
-    const key = tx.normalizedMerchant || tx.description.toUpperCase();
-    let entry = map.get(key);
-    if (!entry) {
-      entry = {
-        samples: new Set(),
-        totalSpend: 0,
-        count: 0,
-        years: new Set(),
-        cards: new Set(),
-        catCounts: new Map(),
-        sourceCounts: new Map(),
-      };
-      map.set(key, entry);
-    }
-    if (entry.samples.size < 4) entry.samples.add(tx.description);
-    entry.totalSpend += tx.amount;
-    entry.count += 1;
-    entry.years.add(tx.year);
-    entry.cards.add(tx.accountName || tx.cardName);
-    const catKey = `${tx.category}|||${tx.subcategory}`;
-    entry.catCounts.set(catKey, (entry.catCounts.get(catKey) || 0) + 1);
-    entry.sourceCounts.set(
-      tx.mappingSource,
-      (entry.sourceCounts.get(tx.mappingSource) || 0) + 1
-    );
+/**
+ * Builds a contiguous monthly timeline of category spending totals across the entire
+ * loaded dataset (sorted chronologically, categories ranked by total spend descending
+ * with Unknown placed at the end).
+ */
+export function computeMonthlyCategorySeries(
+  transactions: CategorizedTransaction[],
+  excludePayments = true
+): MonthlyCategorySeries {
+  const active = filterActiveSpending(transactions, excludePayments);
+  if (active.length === 0) {
+    return { months: [], categories: [] };
   }
 
-  return Array.from(map.entries())
-    .map(([normalizedMerchant, d]) => {
-      const yearsActive = Array.from(d.years).sort((a, b) => a - b);
-      let topCatKey = `${UNKNOWN_CATEGORY}|||${UNKNOWN_SUBCATEGORY}`;
-      let topCatVotes = -1;
-      for (const [k, v] of d.catCounts.entries()) {
-        if (v > topCatVotes) {
-          topCatVotes = v;
-          topCatKey = k;
-        }
+  let minYm = Infinity;
+  let maxYm = -Infinity;
+  const monthBuckets = new Map<number, { total: number; byCat: Map<string, number> }>();
+  const catTotals = new Map<string, number>();
+
+  for (const tx of active) {
+    if (!Number.isFinite(tx.year) || !Number.isFinite(tx.month)) continue;
+    const m = Math.max(1, Math.min(12, tx.month));
+    const ym = tx.year * 12 + (m - 1);
+    if (ym < minYm) minYm = ym;
+    if (ym > maxYm) maxYm = ym;
+
+    let bucket = monthBuckets.get(ym);
+    if (!bucket) {
+      bucket = { total: 0, byCat: new Map<string, number>() };
+      monthBuckets.set(ym, bucket);
+    }
+    bucket.total += tx.amount;
+    bucket.byCat.set(tx.category, (bucket.byCat.get(tx.category) || 0) + tx.amount);
+    catTotals.set(tx.category, (catTotals.get(tx.category) || 0) + tx.amount);
+  }
+
+  if (!Number.isFinite(minYm) || !Number.isFinite(maxYm)) {
+    return { months: [], categories: [] };
+  }
+
+  const months: MonthlyCategoryPoint[] = [];
+  for (let ym = minYm; ym <= maxYm; ym++) {
+    const year = Math.floor(ym / 12);
+    const monthIdx = ym % 12;
+    const month = monthIdx + 1;
+    const key = `${year}-${String(month).padStart(2, '0')}`;
+    const label = `${SHORT_MONTHS[monthIdx]} ${year}`;
+    const shortLabel = `${SHORT_MONTHS[monthIdx]} '${String(year).slice(-2)}`;
+    const bucket = monthBuckets.get(ym);
+    const byCategory: Record<string, number> = {};
+    if (bucket) {
+      for (const [cat, amt] of bucket.byCat.entries()) {
+        byCategory[cat] = amt;
       }
-      const [currentCategory, currentSubcategory] = topCatKey.split('|||');
-      let topSource: 'manual' | 'rule' | 'unknown' = 'unknown';
-      let topSourceVotes = -1;
-      for (const [s, v] of d.sourceCounts.entries()) {
-        if (v > topSourceVotes) {
-          topSourceVotes = v;
-          topSource = s;
-        }
-      }
+    }
+    months.push({
+      key,
+      year,
+      month,
+      label,
+      shortLabel,
+      totalSpend: bucket?.total || 0,
+      byCategory,
+    });
+  }
 
-      return {
-        normalizedMerchant,
-        sampleDescriptions: Array.from(d.samples),
-        totalSpend: d.totalSpend,
-        transactionCount: d.count,
-        yearsActive,
-        firstYear: yearsActive[0],
-        lastYear: yearsActive[yearsActive.length - 1],
-        cardNames: Array.from(d.cards),
-        currentCategory,
-        currentSubcategory,
-        mappingSource: topSource,
-      };
-    })
-    .sort((a, b) => b.totalSpend - a.totalSpend);
+  const monthCount = Math.max(1, months.length);
+  const categories = Array.from(catTotals.entries())
+    .map(([category, totalSpend]) => ({
+      category,
+      totalSpend,
+      monthlyAverage: totalSpend / monthCount,
+    }))
+    .sort((a, b) => {
+      if (a.category === UNKNOWN_CATEGORY && b.category !== UNKNOWN_CATEGORY) return 1;
+      if (b.category === UNKNOWN_CATEGORY && a.category !== UNKNOWN_CATEGORY) return -1;
+      return b.totalSpend - a.totalSpend;
+    });
+
+  return { months, categories };
 }
 
-export function computeUnmappedClusters(
+/**
+ * Aggregates transactions by original Payee string sorted strictly by TotalSpend descending.
+ * Used both for AI assistance payee export and unmapped payee inspection.
+ */
+export function computePayeesBySpend(
   transactions: CategorizedTransaction[],
   excludePayments = true
-): MerchantCluster[] {
-  const unmapped = filterActiveSpending(transactions, excludePayments).filter(
-    (tx) => tx.category === UNKNOWN_CATEGORY
-  );
-  return aggregateMerchantClusters(unmapped);
-}
-
-export function computeAllMerchantClusters(
-  transactions: CategorizedTransaction[],
-  excludePayments = true
-): MerchantCluster[] {
-  const active = filterActiveSpending(transactions, excludePayments);
-  return aggregateMerchantClusters(active);
-}
-
-export function computeRawPayeeClusters(
-  transactions: CategorizedTransaction[],
-  excludePayments = true
-): RawPayeeCluster[] {
+): PayeeSpendSummary[] {
   const active = filterActiveSpending(transactions, excludePayments);
   const map = new Map<
     string,
     {
-      resolvedNormalizedPayee: string;
-      aliasSource: 'alias' | 'raw';
-      matchedAliasId?: string;
+      payee: string;
       totalSpend: number;
       count: number;
-      years: Set<number>;
+      firstYear: number;
+      lastYear: number;
+      catSpend: Map<string, { category: string; subcategory: string; spend: number }>;
+      matchedPattern?: string;
+      matchedRuleId?: string;
+      overriddenCount: number;
     }
   >();
 
   for (const tx of active) {
-    const rawPayee = tx.description.trim();
-    if (!rawPayee) continue;
-    let entry = map.get(rawPayee);
+    const payee = tx.description.trim();
+    if (!payee) continue;
+    const key = payee.toUpperCase();
+    let entry = map.get(key);
     if (!entry) {
       entry = {
-        resolvedNormalizedPayee: tx.normalizedMerchant,
-        aliasSource: tx.aliasSource,
-        matchedAliasId: tx.matchedAliasId,
+        payee,
         totalSpend: 0,
         count: 0,
-        years: new Set(),
+        firstYear: tx.year,
+        lastYear: tx.year,
+        catSpend: new Map(),
+        matchedPattern: tx.matchedPattern,
+        matchedRuleId: tx.matchedRuleId,
+        overriddenCount: 0,
       };
-      map.set(rawPayee, entry);
+      map.set(key, entry);
     }
+
     entry.totalSpend += tx.amount;
     entry.count += 1;
-    entry.years.add(tx.year);
+    if (tx.year < entry.firstYear) entry.firstYear = tx.year;
+    if (tx.year > entry.lastYear) entry.lastYear = tx.year;
+    if (tx.isOverridden) entry.overriddenCount += 1;
+    if (!entry.matchedPattern && tx.matchedPattern) {
+      entry.matchedPattern = tx.matchedPattern;
+      entry.matchedRuleId = tx.matchedRuleId;
+    }
+
+    const catKey = `${tx.category}\u0000${tx.subcategory}`;
+    const prevCat = entry.catSpend.get(catKey);
+    if (prevCat) {
+      prevCat.spend += tx.amount;
+    } else {
+      entry.catSpend.set(catKey, {
+        category: tx.category,
+        subcategory: tx.subcategory,
+        spend: tx.amount,
+      });
+    }
   }
 
-  return Array.from(map.entries())
-    .map(([rawPayee, d]) => {
-      const yearsArr = Array.from(d.years).sort((a, b) => a - b);
+  return Array.from(map.values())
+    .map((d) => {
+      const topCat = Array.from(d.catSpend.values()).sort(
+        (a, b) => Math.abs(b.spend) - Math.abs(a.spend)
+      )[0] || { category: UNKNOWN_CATEGORY, subcategory: UNKNOWN_SUBCATEGORY };
+
       return {
-        rawPayee,
-        resolvedNormalizedPayee: d.resolvedNormalizedPayee,
-        aliasSource: d.aliasSource,
-        matchedAliasId: d.matchedAliasId,
+        payee: d.payee,
         totalSpend: d.totalSpend,
         transactionCount: d.count,
-        firstYear: yearsArr[0],
-        lastYear: yearsArr[yearsArr.length - 1],
+        firstYear: d.firstYear,
+        lastYear: d.lastYear,
+        category: topCat.category,
+        subcategory: topCat.subcategory,
+        matchedPattern: d.matchedPattern,
+        matchedRuleId: d.matchedRuleId,
+        overriddenCount: d.overriddenCount,
       };
     })
-    .sort((a, b) => b.totalSpend - a.totalSpend);
+    .sort((a, b) => b.totalSpend - a.totalSpend || b.transactionCount - a.transactionCount);
 }
 
 export function mergeCategoriesIntoConfig(

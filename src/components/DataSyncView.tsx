@@ -1,9 +1,11 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Download,
+  FileText,
   FolderOpen,
   RefreshCw,
   Save,
+  Sparkles,
   Unlink,
   Upload,
 } from 'lucide-react';
@@ -12,37 +14,28 @@ import {
   CategoryConfig,
   ImportedFileRecord,
   MappingConfig,
-  PayeeAliasConfig,
   RuleMatchType,
   ScanSettings,
   Transaction,
 } from '../types/finance';
 import { StatementScanner } from './StatementScanner';
 import {
-  computeAllMerchantClusters,
-  computeRawPayeeClusters,
-  computeUnmappedClusters,
+  computePayeesBySpend,
   filterActiveSpending,
   formatCurrency,
   UNKNOWN_CATEGORY,
 } from '../utils/categorizer';
 import { downloadTextFile } from '../utils/download';
 import {
+  buildAiMappingInstructions,
   buildCategoriesCsv,
-  buildPayeeAliasesCsv,
   buildPayeeMappingCsv,
+  buildPayeesBySpendCsv,
   parseCategoriesFile,
-  parsePayeeAliasesFile,
   parsePayeeMappingFile,
 } from '../utils/payeeMappingFile';
 import { deduplicateTransactions, parseCsvStatement } from '../utils/parsers';
 import { generateCsvExport } from '../utils/reportGenerator';
-
-interface BulkAliasImportSummary {
-  added: number;
-  updated: number;
-  removed: number;
-}
 
 interface BulkMappingImportSummary {
   addedCategories: number;
@@ -55,22 +48,14 @@ interface BulkMappingImportSummary {
 interface DataSyncViewProps {
   transactions: CategorizedTransaction[];
   categoryConfig: CategoryConfig;
-  aliasConfig: PayeeAliasConfig;
   mappingConfig: MappingConfig;
   excludePayments: boolean;
   invertCsvSigns: boolean;
-  onBulkApplyAliases: (
+  onBulkApplyMappings: (
     entries: Array<{
       pattern: string;
       matchType: RuleMatchType;
       priority: number;
-      normalizedPayee: string;
-    }>,
-    options?: { replaceExisting?: boolean }
-  ) => BulkAliasImportSummary;
-  onBulkApplyMappings: (
-    entries: Array<{
-      normalizedPayee: string;
       category: string;
       subcategory: string;
     }>,
@@ -82,7 +67,7 @@ interface DataSyncViewProps {
     mergedTransactions: Transaction[],
     newFiles: ImportedFileRecord[]
   ) => void;
-  onApplyStarterPresets?: () => void;
+  onRestoreStarterMappings?: () => void;
   onSaveWorkspaceSnapshot?: () => void;
   onOpenWorkspaceSnapshot?: () => void;
   localFolderLabel?: string | null;
@@ -113,15 +98,13 @@ interface DataSyncViewProps {
 export const DataSyncView: React.FC<DataSyncViewProps> = ({
   transactions,
   categoryConfig,
-  aliasConfig,
   mappingConfig,
   excludePayments,
   invertCsvSigns,
-  onBulkApplyAliases,
   onBulkApplyMappings,
   onUpdateCategories,
   onImportTransactionsCsv,
-  onApplyStarterPresets,
+  onRestoreStarterMappings,
   onSaveWorkspaceSnapshot,
   onOpenWorkspaceSnapshot,
   localFolderLabel,
@@ -144,7 +127,6 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
 }) => {
   const txUploadRef = useRef<HTMLInputElement>(null);
   const catUploadRef = useRef<HTMLInputElement>(null);
-  const aliasUploadRef = useRef<HTMLInputElement>(null);
   const mappingUploadRef = useRef<HTMLInputElement>(null);
 
   const [replaceOnUpload, setReplaceOnUpload] = useState(true);
@@ -155,24 +137,14 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
     [transactions, excludePayments]
   );
 
-  const rawPayeeClusters = useMemo(
-    () => computeRawPayeeClusters(transactions, excludePayments),
+  const payeesBySpend = useMemo(
+    () => computePayeesBySpend(transactions, excludePayments),
     [transactions, excludePayments]
   );
 
-  const unaliasedCount = useMemo(
-    () => rawPayeeClusters.filter((r) => r.aliasSource === 'raw').length,
-    [rawPayeeClusters]
-  );
-
-  const unmappedRawClusters = useMemo(
-    () => computeUnmappedClusters(transactions, excludePayments),
-    [transactions, excludePayments]
-  );
-
-  const allRawClusters = useMemo(
-    () => computeAllMerchantClusters(transactions, excludePayments),
-    [transactions, excludePayments]
+  const unmappedPayeesCount = useMemo(
+    () => payeesBySpend.filter((p) => p.category === UNKNOWN_CATEGORY).length,
+    [payeesBySpend]
   );
 
   const unknownStats = useMemo(() => {
@@ -195,7 +167,7 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
   }, [activeTxs]);
 
   const handleDownloadTransactionsCsv = () => {
-    const csv = generateCsvExport(activeTxs);
+    const csv = generateCsvExport(transactions);
     downloadTextFile(csv, 'transactions.csv', 'text/csv');
   };
 
@@ -255,41 +227,42 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
     e.target.value = '';
   };
 
-  const handleDownloadAliasesCsv = () => {
-    downloadTextFile(
-      buildPayeeAliasesCsv(transactions, aliasConfig, excludePayments),
-      'payee-aliases.csv',
-      'text/csv'
-    );
-  };
-
-  const handleUploadAliasesFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setStatusBanner(null);
-    try {
-      const text = await file.text();
-      const parsed = parsePayeeAliasesFile(file.name, text);
-      if (parsed.error) {
-        setStatusBanner(parsed.error);
-        e.target.value = '';
-        return;
-      }
-      const res = onBulkApplyAliases(parsed.entries, { replaceExisting: replaceOnUpload });
-      setStatusBanner(
-        `${replaceOnUpload ? 'Replaced' : 'Merged'} payee aliases from ${file.name}: ${res.added} added, ${res.updated} updated, ${res.removed} removed.`
-      );
-    } catch {
-      setStatusBanner('Failed to read payee aliases file.');
-    }
-    e.target.value = '';
-  };
-
   const handleDownloadMappingsCsv = () => {
     downloadTextFile(
       buildPayeeMappingCsv(transactions, mappingConfig, excludePayments),
       'payee-mappings.csv',
       'text/csv'
+    );
+  };
+
+  const handleDownloadPayeesBySpendCsv = () => {
+    downloadTextFile(
+      buildPayeesBySpendCsv(transactions, excludePayments),
+      'payees-by-spend.csv',
+      'text/csv'
+    );
+  };
+
+  const handleDownloadAiInstructions = () => {
+    downloadTextFile(
+      buildAiMappingInstructions({
+        totalPayees: payeesBySpend.length,
+        unmappedPayees: unmappedPayeesCount,
+        unmappedSpend: unknownStats.unknownSpend,
+        ruleCount: mappingConfig.mappings.length,
+      }),
+      'ai-mapping-instructions.md',
+      'text/markdown'
+    );
+  };
+
+  const handleDownloadAllAiFiles = () => {
+    handleDownloadPayeesBySpendCsv();
+    window.setTimeout(() => handleDownloadMappingsCsv(), 150);
+    window.setTimeout(() => handleDownloadCategoriesCsv(), 300);
+    window.setTimeout(() => handleDownloadAiInstructions(), 450);
+    setStatusBanner(
+      'Downloaded AI assistance bundle: payees-by-spend.csv, payee-mappings.csv, categories.csv, and ai-mapping-instructions.md.'
     );
   };
 
@@ -334,13 +307,6 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
         onChange={handleUploadCategoriesFile}
       />
       <input
-        ref={aliasUploadRef}
-        type="file"
-        accept=".csv,.json"
-        className="hidden"
-        onChange={handleUploadAliasesFile}
-      />
-      <input
         ref={mappingUploadRef}
         type="file"
         accept=".csv,.json"
@@ -348,7 +314,7 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
         onChange={handleUploadMappingsFile}
       />
 
-      {/* 4-File Import/Export Hub + Folder Sync */}
+      {/* 3-File Import/Export Hub + Folder Sync */}
       <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
@@ -356,7 +322,7 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
               Import, Export &amp; Local Folder Sync
             </h2>
             <p className="text-sm text-slate-500 mt-1 max-w-3xl">
-              Your workspace is saved automatically on your device between sessions. Use this page to link a local folder for automatic CSV sync, import or export individual CSV tables (<span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">transactions.csv</span>, <span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">categories.csv</span>, <span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">payee-aliases.csv</span>, <span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">payee-mappings.csv</span>), or back up a full workspace file.
+              Your workspace is saved automatically on your device between sessions. Link a local folder for automatic CSV sync, import or export individual CSV tables (<span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">transactions.csv</span>, <span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">categories.csv</span>, <span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">payee-mappings.csv</span>), or back up a full workspace file.
             </p>
           </div>
 
@@ -382,7 +348,7 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
                 <span>
                   {localFolderLabel
                     ? `Local Data Folder: ${localFolderLabel}`
-                    : 'Local Data Folder (Auto-Sync 4 CSVs on Disk)'}
+                    : 'Local Data Folder (Auto-Sync 3 CSVs on Disk)'}
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 mt-0.5">
@@ -464,8 +430,8 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
           </div>
         )}
 
-        {/* 4 Files Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        {/* 3 Files Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           {/* 1. transactions.csv */}
           <div className="border border-slate-200 rounded-md p-3.5 bg-slate-50/70 flex flex-col justify-between gap-3">
             <div>
@@ -473,13 +439,13 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
                 transactions.csv
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                {activeTxs.length.toLocaleString()} transactions with Raw Payee, Payee, Category &amp; Subcategory
+                {activeTxs.length.toLocaleString()} included ({transactions.length.toLocaleString()} total with Payee, Category, Overridden &amp; Included flag)
               </div>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={activeTxs.length === 0}
+                disabled={transactions.length === 0}
                 onClick={handleDownloadTransactionsCsv}
                 className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 disabled:opacity-50 border border-slate-300 rounded"
               >
@@ -528,51 +494,20 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
             </div>
           </div>
 
-          {/* 3. payee-aliases.csv */}
-          <div className="border border-slate-200 rounded-md p-3.5 bg-slate-50/70 flex flex-col justify-between gap-3">
-            <div>
-              <div className="font-mono text-xs font-semibold text-slate-900">
-                payee-aliases.csv
-              </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">
-                {aliasConfig.rules.length} alias rules ({unaliasedCount} raw payees without alias)
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={rawPayeeClusters.length === 0 && aliasConfig.rules.length === 0}
-                onClick={handleDownloadAliasesCsv}
-                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 disabled:opacity-50 border border-slate-300 rounded"
-              >
-                <Download className="w-3 h-3" />
-                Export
-              </button>
-              <button
-                type="button"
-                onClick={() => aliasUploadRef.current?.click()}
-                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
-              >
-                <Upload className="w-3 h-3" />
-                Import
-              </button>
-            </div>
-          </div>
-
-          {/* 4. payee-mappings.csv */}
+          {/* 3. payee-mappings.csv */}
           <div className="border border-slate-200 rounded-md p-3.5 bg-slate-50/70 flex flex-col justify-between gap-3">
             <div>
               <div className="font-mono text-xs font-semibold text-slate-900">
                 payee-mappings.csv
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                {mappingConfig.mappings.length} payee category mappings ({unmappedRawClusters.length} unmapped)
+                {mappingConfig.mappings.length} pattern rules ({unmappedPayeesCount} unique unmapped payees)
               </div>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={allRawClusters.length === 0 && mappingConfig.mappings.length === 0}
+                disabled={mappingConfig.mappings.length === 0 && payeesBySpend.length === 0}
                 onClick={handleDownloadMappingsCsv}
                 className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-100 disabled:opacity-50 border border-slate-300 rounded"
               >
@@ -591,8 +526,8 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
           </div>
         </div>
 
-        {/* Full Workspace Snapshot + Starter Presets */}
-        {(onSaveWorkspaceSnapshot || onOpenWorkspaceSnapshot || onApplyStarterPresets) && (
+        {/* Full Workspace Snapshot + Starter Retailer Rules */}
+        {(onSaveWorkspaceSnapshot || onOpenWorkspaceSnapshot || onRestoreStarterMappings) && (
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
             <div className="flex flex-wrap items-center gap-2">
               {onSaveWorkspaceSnapshot && (
@@ -617,13 +552,13 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
               )}
             </div>
 
-            {onApplyStarterPresets && (unmappedRawClusters.length > 0 || unaliasedCount > 0) && (
+            {onRestoreStarterMappings && (
               <button
                 type="button"
-                onClick={onApplyStarterPresets}
+                onClick={onRestoreStarterMappings}
                 className="px-3.5 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md whitespace-nowrap shrink-0"
               >
-                Load Common Aliases &amp; Mappings
+                Add Default Starter Retailers
               </button>
             )}
           </div>
@@ -656,6 +591,93 @@ export const DataSyncView: React.FC<DataSyncViewProps> = ({
               style={{ width: `${Math.min(100, unknownStats.mappedPct)}%` }}
             />
           </div>
+        </div>
+      </div>
+
+      {/* AI Assistance Bundle Export */}
+      <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-teal-700" />
+              <h3 className="text-base font-semibold text-slate-900">
+                AI Assistance (External Rule Builder)
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 mt-1 max-w-3xl">
+              Download your unique payees (sorted by total dollar spend descending), your current{' '}
+              <span className="font-mono bg-slate-100 px-1 py-0.5 rounded">payee-mappings.csv</span>, your{' '}
+              <span className="font-mono bg-slate-100 px-1 py-0.5 rounded">categories.csv</span>, and an AI instruction guide so any AI agent can extend your pattern mappings highest-spend payees first. Then upload the updated{' '}
+              <span className="font-mono bg-slate-100 px-1 py-0.5 rounded">payee-mappings.csv</span> above.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={payeesBySpend.length === 0 && mappingConfig.mappings.length === 0}
+            onClick={handleDownloadAllAiFiles}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 rounded-md whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Download All AI Assistance Files (4)
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="border border-slate-200 rounded-md px-3.5 py-2.5 bg-slate-50/70">
+            <div className="text-slate-500">Unique Payees</div>
+            <div className="font-mono font-semibold text-slate-900 tabular-nums text-sm mt-0.5">
+              {payeesBySpend.length.toLocaleString()}
+            </div>
+          </div>
+          <div className="border border-slate-200 rounded-md px-3.5 py-2.5 bg-slate-50/70">
+            <div className="text-slate-500">Unmapped Payees</div>
+            <div className="font-mono font-semibold text-amber-800 tabular-nums text-sm mt-0.5">
+              {unmappedPayeesCount.toLocaleString()} ({formatCurrency(unknownStats.unknownSpend)})
+            </div>
+          </div>
+          <div className="border border-slate-200 rounded-md px-3.5 py-2.5 bg-slate-50/70">
+            <div className="text-slate-500">Active Pattern Rules</div>
+            <div className="font-mono font-semibold text-teal-800 tabular-nums text-sm mt-0.5">
+              {mappingConfig.mappings.length.toLocaleString()}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            disabled={payeesBySpend.length === 0}
+            onClick={handleDownloadPayeesBySpendCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-300 rounded-md"
+          >
+            <Download className="w-3.5 h-3.5" />
+            payees-by-spend.csv (sorted $)
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadMappingsCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md"
+          >
+            <Download className="w-3.5 h-3.5" />
+            payee-mappings.csv
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadCategoriesCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md"
+          >
+            <Download className="w-3.5 h-3.5" />
+            categories.csv
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadAiInstructions}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            ai-mapping-instructions.md
+          </button>
         </div>
       </div>
 

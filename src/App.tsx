@@ -5,9 +5,6 @@ import {
   CategoryConfig,
   ImportedFileRecord,
   MappingConfig,
-  MappingViewMode,
-  PayeeAliasConfig,
-  PayeeAliasRule,
   PayeeCategoryMapping,
   RuleMatchType,
   ScanSettings,
@@ -17,20 +14,23 @@ import {
 import {
   categorizeTransactions,
   computeAnnualSummaries,
+  computeMonthlyCategorySeries,
   computeYearCategoryBreakdown,
   filterActiveSpending,
   formatCurrency,
   mergeCategoriesIntoConfig,
+  testPatternMatches,
   UNKNOWN_CATEGORY,
 } from './utils/categorizer';
 import {
+  createDefaultMappingConfig,
+  DEFAULT_STARTER_MAPPINGS,
   generateTwentyYearDemoArchive,
-  SAMPLE_STARTER_ALIASES,
-  SAMPLE_STARTER_MAPPINGS,
 } from './utils/demoData';
 import { downloadTextFile } from './utils/download';
 import { Sidebar } from './components/Sidebar';
 import { AnnualBarChart } from './components/AnnualBarChart';
+import { CategoryTrendChart } from './components/CategoryTrendChart';
 import { YearBreakdownView } from './components/YearBreakdownView';
 import { MappingWorkbench } from './components/MappingWorkbench';
 import { ConfigEditor } from './components/ConfigEditor';
@@ -43,18 +43,17 @@ import {
   IDB_KEYS,
   idbGet,
   idbSet,
-  loadFourCsvsFromFolder,
+  loadCsvsFromFolder,
   LocalFolderConnection,
   pickLocalDataFolder,
   restoreLocalFolderConnection,
-  saveFourCsvsToFolder,
+  saveCsvsToFolder,
 } from './utils/localPersistence';
 import { deduplicateExistingArchive } from './utils/parsers';
 
 const STORAGE_KEYS = {
   CATEGORIES: 'ledgerspan_categories_v1',
-  ALIASES: 'ledgerspan_aliases_v2',
-  MAPPINGS: 'ledgerspan_mappings_v2',
+  MAPPINGS: 'ledgerspan_mappings_v3',
   TRANSACTIONS: 'ledgerspan_transactions_v1',
   FILES: 'ledgerspan_files_v1',
   SETTINGS: 'ledgerspan_scan_settings_v1',
@@ -168,22 +167,9 @@ export default function App() {
     safeReadStorage(STORAGE_KEYS.CATEGORIES, FALLBACK_CATEGORIES)
   );
 
-  // Stage 1: Raw Payee -> Normalized Payee alias rules
-  const [aliasConfig, setAliasConfig] = useState<PayeeAliasConfig>(() =>
-    safeReadStorage(STORAGE_KEYS.ALIASES, {
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      rules: [],
-    })
-  );
-
-  // Stage 2: Normalized Payee -> Category & Subcategory exact mappings
+  // Pattern -> Category & Subcategory mapping rules (seeded with common starter retailers)
   const [mappingConfig, setMappingConfig] = useState<MappingConfig>(() =>
-    safeReadStorage(STORAGE_KEYS.MAPPINGS, {
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      mappings: [],
-    })
+    safeReadStorage(STORAGE_KEYS.MAPPINGS, createDefaultMappingConfig())
   );
 
   const [rawTransactions, setRawTransactions] = useState<Transaction[]>(() =>
@@ -208,7 +194,6 @@ export default function App() {
   const [fileMenuOpen, setFileMenuOpen] = useState<boolean>(false);
   const [showNewConfirmModal, setShowNewConfirmModal] = useState<boolean>(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
-  const [mappingMode, setMappingMode] = useState<MappingViewMode>('transactions');
   const [groupTransactions, setGroupTransactions] = useState<boolean>(false);
   const [txFilter, setTxFilter] = useState<TransactionFilterState>({
     year: 'ALL',
@@ -216,6 +201,7 @@ export default function App() {
     category: 'ALL',
     subcategory: 'ALL',
     account: 'ALL',
+    inclusion: 'all',
     search: '',
   });
 
@@ -254,10 +240,9 @@ export default function App() {
     let cancelled = false;
 
     const hydrate = async () => {
-      const [idbCats, idbAliases, idbMappings, idbTxs, idbFiles, idbSettings, idbAutoSave] =
+      const [idbCats, idbMappings, idbTxs, idbFiles, idbSettings, idbAutoSave] =
         await Promise.all([
           idbGet<CategoryConfig>(IDB_KEYS.CATEGORIES),
-          idbGet<PayeeAliasConfig>(IDB_KEYS.ALIASES),
           idbGet<MappingConfig>(IDB_KEYS.MAPPINGS),
           idbGet<Transaction[]>(IDB_KEYS.TRANSACTIONS),
           idbGet<ImportedFileRecord[]>(IDB_KEYS.FILES),
@@ -303,26 +288,8 @@ export default function App() {
         }
       }
 
-      if (idbAliases && Array.isArray(idbAliases.rules)) {
-        const localRulesLen = safeReadStorage<PayeeAliasConfig>(STORAGE_KEYS.ALIASES, {
-          version: 1,
-          updatedAt: '',
-          rules: [],
-        }).rules.length;
-        if (idbAliases.rules.length > 0 || localRulesLen === 0) {
-          setAliasConfig(idbAliases);
-        }
-      }
-
       if (idbMappings && Array.isArray(idbMappings.mappings)) {
-        const localMapLen = safeReadStorage<MappingConfig>(STORAGE_KEYS.MAPPINGS, {
-          version: 1,
-          updatedAt: '',
-          mappings: [],
-        }).mappings.length;
-        if (idbMappings.mappings.length > 0 || localMapLen === 0) {
-          setMappingConfig(idbMappings);
-        }
+        setMappingConfig(idbMappings);
       }
 
       const resolvedSettings = idbSettings ? { ...DEFAULT_SETTINGS, ...idbSettings } : scanSettings;
@@ -345,7 +312,7 @@ export default function App() {
       if (!cancelled && conn) {
         setLocalFolder(conn);
         try {
-          const loaded = await loadFourCsvsFromFolder(
+          const loaded = await loadCsvsFromFolder(
             conn,
             resolvedCats,
             resolvedSettings.invertCsvSigns,
@@ -353,7 +320,6 @@ export default function App() {
           );
           if (!cancelled) {
             if (loaded.categoryConfig) setCategoryConfig(loaded.categoryConfig);
-            if (loaded.aliasConfig) setAliasConfig(loaded.aliasConfig);
             if (loaded.mappingConfig) setMappingConfig(loaded.mappingConfig);
             if (loaded.transactions) setRawTransactions(loaded.transactions);
             if (loaded.importedFiles) setImportedFiles(loaded.importedFiles);
@@ -392,11 +358,6 @@ export default function App() {
   }, [categoryConfig]);
 
   useEffect(() => {
-    safeWriteStorage(STORAGE_KEYS.ALIASES, aliasConfig);
-    if (idbHydratedRef.current) void idbSet(IDB_KEYS.ALIASES, aliasConfig);
-  }, [aliasConfig]);
-
-  useEffect(() => {
     safeWriteStorage(STORAGE_KEYS.MAPPINGS, mappingConfig);
     if (idbHydratedRef.current) void idbSet(IDB_KEYS.MAPPINGS, mappingConfig);
   }, [mappingConfig]);
@@ -424,25 +385,23 @@ export default function App() {
     () =>
       categorizeTransactions(
         rawTransactions,
-        aliasConfig.rules,
         mappingConfig.mappings,
         categoryConfig
       ),
-    [rawTransactions, aliasConfig.rules, mappingConfig.mappings, categoryConfig]
+    [rawTransactions, mappingConfig.mappings, categoryConfig]
   );
 
-  // Debounced auto-save to connected local folder (4 CSV files on disk)
+  // Debounced auto-save to connected local folder (3 CSV files on disk)
   useEffect(() => {
     if (!localFolder || !folderAutoSave || folderNeedsPermission || !folderReadyRef.current) {
       return;
     }
     const timer = window.setTimeout(() => {
-      saveFourCsvsToFolder(
+      saveCsvsToFolder(
         localFolder,
         {
           transactions: categorizedTransactions,
           categoryConfig,
-          aliasConfig,
           mappingConfig,
           excludePayments: scanSettings.excludePayments,
         },
@@ -450,7 +409,7 @@ export default function App() {
       )
         .then(() => {
           setFolderSyncStatus(
-            `Auto-saved 4 CSVs to "${localFolder.label}" at ${new Date().toLocaleTimeString([], {
+            `Auto-saved 3 CSVs to "${localFolder.label}" at ${new Date().toLocaleTimeString([], {
               hour: '2-digit',
               minute: '2-digit',
             })}.`
@@ -473,7 +432,6 @@ export default function App() {
     folderNeedsPermission,
     categorizedTransactions,
     categoryConfig,
-    aliasConfig,
     mappingConfig,
     scanSettings.excludePayments,
   ]);
@@ -483,7 +441,7 @@ export default function App() {
       const conn = await pickLocalDataFolder();
       setLocalFolder(conn);
       setFolderNeedsPermission(false);
-      const loaded = await loadFourCsvsFromFolder(
+      const loaded = await loadCsvsFromFolder(
         conn,
         categoryConfig,
         scanSettings.invertCsvSigns,
@@ -491,7 +449,6 @@ export default function App() {
       );
       if (loaded.foundAnyFile) {
         if (loaded.categoryConfig) setCategoryConfig(loaded.categoryConfig);
-        if (loaded.aliasConfig) setAliasConfig(loaded.aliasConfig);
         if (loaded.mappingConfig) setMappingConfig(loaded.mappingConfig);
         if (loaded.transactions) setRawTransactions(loaded.transactions);
         if (loaded.importedFiles) setImportedFiles(loaded.importedFiles);
@@ -499,19 +456,18 @@ export default function App() {
           `Connected "${conn.label}" and loaded ${loaded.loadedFiles.join(', ')}.`
         );
       } else {
-        await saveFourCsvsToFolder(
+        await saveCsvsToFolder(
           conn,
           {
             transactions: categorizedTransactions,
             categoryConfig,
-            aliasConfig,
             mappingConfig,
             excludePayments: scanSettings.excludePayments,
           },
           true
         );
         setFolderSyncStatus(
-          `Connected "${conn.label}" and saved initial 4 CSV files to disk.`
+          `Connected "${conn.label}" and saved initial 3 CSV files to disk.`
         );
       }
       folderReadyRef.current = true;
@@ -527,7 +483,7 @@ export default function App() {
     const conn = connOverride || localFolder;
     if (!conn) return;
     try {
-      const loaded = await loadFourCsvsFromFolder(
+      const loaded = await loadCsvsFromFolder(
         conn,
         categoryConfig,
         scanSettings.invertCsvSigns,
@@ -537,7 +493,6 @@ export default function App() {
       folderReadyRef.current = true;
       if (loaded.foundAnyFile) {
         if (loaded.categoryConfig) setCategoryConfig(loaded.categoryConfig);
-        if (loaded.aliasConfig) setAliasConfig(loaded.aliasConfig);
         if (loaded.mappingConfig) setMappingConfig(loaded.mappingConfig);
         if (loaded.transactions) setRawTransactions(loaded.transactions);
         if (loaded.importedFiles) setImportedFiles(loaded.importedFiles);
@@ -557,12 +512,11 @@ export default function App() {
   const handleSaveToLocalFolder = async () => {
     if (!localFolder) return;
     try {
-      await saveFourCsvsToFolder(
+      await saveCsvsToFolder(
         localFolder,
         {
           transactions: categorizedTransactions,
           categoryConfig,
-          aliasConfig,
           mappingConfig,
           excludePayments: scanSettings.excludePayments,
         },
@@ -570,7 +524,7 @@ export default function App() {
       );
       setFolderNeedsPermission(false);
       folderReadyRef.current = true;
-      setFolderSyncStatus(`Saved all 4 CSV files to "${localFolder.label}".`);
+      setFolderSyncStatus(`Saved all 3 CSV files to "${localFolder.label}".`);
     } catch (err) {
       setFolderSyncStatus(
         err instanceof Error ? err.message : 'Could not write to local data folder.'
@@ -639,152 +593,130 @@ export default function App() {
     [categorizedTransactions, selectedYear, scanSettings.excludePayments]
   );
 
-  // ---------------- Stage 1: Alias Handlers ----------------
-  const handleAddAlias = (alias: Omit<PayeeAliasRule, 'id'>) => {
-    const newAlias: PayeeAliasRule = {
-      ...alias,
-      id: `alias_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    };
-    setAliasConfig((prev) => ({
-      ...prev,
-      updatedAt: new Date().toISOString(),
-      rules: [...prev.rules, newAlias],
-    }));
-  };
+  const monthlyCategorySeries = useMemo(
+    () =>
+      computeMonthlyCategorySeries(
+        categorizedTransactions,
+        scanSettings.excludePayments
+      ),
+    [categorizedTransactions, scanSettings.excludePayments]
+  );
 
-  const handleUpdateAlias = (aliasId: string, updates: Partial<PayeeAliasRule>) => {
-    setAliasConfig((prev) => ({
-      ...prev,
-      updatedAt: new Date().toISOString(),
-      rules: prev.rules.map((r) => (r.id === aliasId ? { ...r, ...updates } : r)),
-    }));
-  };
+  // ---------------- Pattern -> Category Mapping Handlers ----------------
+  const handleSavePatternMapping = (params: {
+    existingRuleId?: string;
+    pattern: string;
+    matchType: RuleMatchType;
+    priority?: number;
+    category: string;
+    subcategory: string;
+  }): { ruleId: string; clearedOverrides: number } => {
+    const cleanPattern = params.pattern.trim();
+    const matchType = params.matchType || 'contains';
+    const priority = params.priority ?? 50;
 
-  const handleDeleteAlias = (aliasId: string) => {
-    setAliasConfig((prev) => ({
-      ...prev,
-      updatedAt: new Date().toISOString(),
-      rules: prev.rules.filter((r) => r.id !== aliasId),
-    }));
-  };
-
-  const handleBulkApplyAliases = (
-    entries: Array<{
-      pattern: string;
-      matchType: RuleMatchType;
-      priority: number;
-      normalizedPayee: string;
-    }>,
-    options?: { replaceExisting?: boolean }
-  ) => {
-    let added = 0;
-    let updated = 0;
-    let removed = 0;
-
-    if (options?.replaceExisting) {
-      const prevByKey = new Map<string, PayeeAliasRule>();
-      for (const r of aliasConfig.rules) {
-        prevByKey.set(`${r.pattern.trim().toUpperCase()}|${r.matchType}`, r);
-      }
-      const nextRules: PayeeAliasRule[] = [];
-      const seenKeys = new Set<string>();
-
-      for (const entry of entries) {
-        const pattern = entry.pattern.trim();
-        const normalizedPayee = entry.normalizedPayee.trim();
-        if (!pattern || !normalizedPayee) continue;
-        const matchType = entry.matchType || 'contains';
-        const priority = entry.priority ?? 50;
-        const key = `${pattern.toUpperCase()}|${matchType}`;
-        if (seenKeys.has(key)) continue;
-        seenKeys.add(key);
-
-        const existing = prevByKey.get(key);
-        if (existing) {
-          if (
-            existing.pattern !== pattern ||
-            existing.normalizedPayee !== normalizedPayee ||
-            existing.priority !== priority
-          ) {
-            updated += 1;
-          }
-          nextRules.push({
-            ...existing,
-            pattern,
-            matchType,
-            priority,
-            normalizedPayee,
-          });
-        } else {
-          added += 1;
-          nextRules.push({
-            id: `alias_${Date.now()}_${added}_${Math.random().toString(36).slice(2, 6)}`,
-            pattern,
-            matchType,
-            priority,
-            normalizedPayee,
-          });
-        }
-      }
-
-      removed = aliasConfig.rules.filter(
-        (r) => !seenKeys.has(`${r.pattern.trim().toUpperCase()}|${r.matchType}`)
-      ).length;
-
-      setAliasConfig({
-        ...aliasConfig,
-        updatedAt: new Date().toISOString(),
-        rules: nextRules,
-      });
-    } else {
-      const nextRules = [...aliasConfig.rules];
-      for (const entry of entries) {
-        const pattern = entry.pattern.trim();
-        const normalizedPayee = entry.normalizedPayee.trim();
-        if (!pattern || !normalizedPayee) continue;
-        const matchType = entry.matchType || 'contains';
-        const priority = entry.priority ?? 50;
-        const idx = nextRules.findIndex(
-          (r) =>
-            r.pattern.trim().toUpperCase() === pattern.toUpperCase() &&
-            r.matchType === matchType
-        );
-        if (idx >= 0) {
-          if (
-            nextRules[idx].normalizedPayee !== normalizedPayee ||
-            nextRules[idx].priority !== priority
-          ) {
-            nextRules[idx] = {
-              ...nextRules[idx],
-              pattern,
-              normalizedPayee,
-              priority,
-            };
-            updated += 1;
-          }
-        } else {
-          added += 1;
-          nextRules.push({
-            id: `alias_${Date.now()}_${added}_${Math.random().toString(36).slice(2, 6)}`,
-            pattern,
-            matchType,
-            priority,
-            normalizedPayee,
-          });
-        }
-      }
-
-      setAliasConfig({
-        ...aliasConfig,
-        updatedAt: new Date().toISOString(),
-        rules: nextRules,
-      });
+    const { next: mergedCategories } = mergeCategoriesIntoConfig(categoryConfig, [
+      { category: params.category, subcategory: params.subcategory },
+    ]);
+    if (mergedCategories !== categoryConfig) {
+      setCategoryConfig(mergedCategories);
     }
 
-    return { added, updated, removed };
+    const catObj = mergedCategories.categories.find(
+      (c) => c.name.toLowerCase() === params.category.trim().toLowerCase()
+    );
+    const canonicalCat = catObj?.name || params.category.trim();
+    const canonicalSub =
+      catObj?.subcategories.find(
+        (s) => s.toLowerCase() === params.subcategory.trim().toLowerCase()
+      ) ||
+      catObj?.subcategories[0] ||
+      params.subcategory.trim() ||
+      'General';
+
+    let savedRuleId = params.existingRuleId || '';
+    const keyMatches = (r: PayeeCategoryMapping) =>
+      r.pattern.trim().toUpperCase() === cleanPattern.toUpperCase() &&
+      r.matchType === matchType;
+
+    setMappingConfig((prev) => {
+      const nextRules = [...prev.mappings];
+      const existingIdx = params.existingRuleId
+        ? nextRules.findIndex((r) => r.id === params.existingRuleId)
+        : -1;
+      const duplicateIdx = nextRules.findIndex(
+        (r) => r.id !== params.existingRuleId && keyMatches(r)
+      );
+
+      if (existingIdx >= 0) {
+        savedRuleId = nextRules[existingIdx].id;
+        nextRules[existingIdx] = {
+          ...nextRules[existingIdx],
+          pattern: cleanPattern,
+          matchType,
+          priority: params.priority ?? nextRules[existingIdx].priority ?? 50,
+          category: canonicalCat,
+          subcategory: canonicalSub,
+        };
+        if (duplicateIdx >= 0) {
+          nextRules.splice(duplicateIdx, 1);
+        }
+      } else if (duplicateIdx >= 0) {
+        savedRuleId = nextRules[duplicateIdx].id;
+        nextRules[duplicateIdx] = {
+          ...nextRules[duplicateIdx],
+          pattern: cleanPattern,
+          matchType,
+          priority,
+          category: canonicalCat,
+          subcategory: canonicalSub,
+        };
+      } else {
+        savedRuleId = `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        nextRules.push({
+          id: savedRuleId,
+          pattern: cleanPattern,
+          matchType,
+          priority,
+          category: canonicalCat,
+          subcategory: canonicalSub,
+        });
+      }
+
+      return {
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        mappings: nextRules,
+      };
+    });
+
+    const tempRule: PayeeCategoryMapping = {
+      id: savedRuleId || 'temp',
+      pattern: cleanPattern,
+      matchType,
+      priority,
+      category: canonicalCat,
+      subcategory: canonicalSub,
+    };
+    const overriddenIds = new Set<string>();
+    for (const tx of rawTransactions) {
+      if (tx.manualCategory && testPatternMatches(tempRule, tx.description)) {
+        overriddenIds.add(tx.id);
+      }
+    }
+    if (overriddenIds.size > 0) {
+      setRawTransactions((prev) =>
+        prev.map((tx) =>
+          overriddenIds.has(tx.id)
+            ? { ...tx, manualCategory: undefined, manualSubcategory: undefined }
+            : tx
+        )
+      );
+    }
+
+    return { ruleId: savedRuleId, clearedOverrides: overriddenIds.size };
   };
 
-  // ---------------- Stage 2: Normalized Payee -> Category Handlers ----------------
   const handleUpdateMapping = (
     mappingId: string,
     updates: Partial<PayeeCategoryMapping>
@@ -806,7 +738,9 @@ export default function App() {
 
   const handleBulkApplyMappings = (
     entries: Array<{
-      normalizedPayee: string;
+      pattern: string;
+      matchType: RuleMatchType;
+      priority: number;
       category: string;
       subcategory: string;
     }>,
@@ -839,23 +773,26 @@ export default function App() {
     let mappingsAdded = 0;
     let mappingsUpdated = 0;
     let mappingsRemoved = 0;
+    const touchedRules: PayeeCategoryMapping[] = [];
 
     if (options?.replaceExisting) {
       const prevByKey = new Map<string, PayeeCategoryMapping>();
       for (const m of mappingConfig.mappings) {
-        prevByKey.set(m.normalizedPayee.trim().toUpperCase(), m);
+        prevByKey.set(`${m.pattern.trim().toUpperCase()}|${m.matchType || 'contains'}`, m);
       }
       const nextMappings: PayeeCategoryMapping[] = [];
       const seenKeys = new Set<string>();
 
       for (const entry of entries) {
-        const normalizedPayee = entry.normalizedPayee.trim();
+        const pattern = entry.pattern.trim();
+        const matchType = entry.matchType || 'contains';
+        const priority = entry.priority ?? 50;
         const isUnk =
           !entry.category.trim() ||
           entry.category.trim().toLowerCase() === UNKNOWN_CATEGORY.toLowerCase();
-        if (!normalizedPayee || isUnk) continue;
+        if (!pattern || isUnk) continue;
 
-        const key = normalizedPayee.toUpperCase();
+        const key = `${pattern.toUpperCase()}|${matchType}`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
 
@@ -863,31 +800,40 @@ export default function App() {
         const existing = prevByKey.get(key);
         if (existing) {
           if (
-            existing.normalizedPayee !== normalizedPayee ||
+            existing.pattern !== pattern ||
+            existing.priority !== priority ||
             existing.category !== canonical.category ||
             existing.subcategory !== canonical.subcategory
           ) {
             mappingsUpdated += 1;
           }
-          nextMappings.push({
+          const updatedRule: PayeeCategoryMapping = {
             ...existing,
-            normalizedPayee,
+            pattern,
+            matchType,
+            priority,
             category: canonical.category,
             subcategory: canonical.subcategory,
-          });
+          };
+          nextMappings.push(updatedRule);
+          touchedRules.push(updatedRule);
         } else {
           mappingsAdded += 1;
-          nextMappings.push({
-            id: `map_${Date.now()}_${mappingsAdded}_${Math.random().toString(36).slice(2, 6)}`,
-            normalizedPayee,
+          const addedRule: PayeeCategoryMapping = {
+            id: `rule_${Date.now()}_${mappingsAdded}_${Math.random().toString(36).slice(2, 6)}`,
+            pattern,
+            matchType,
+            priority,
             category: canonical.category,
             subcategory: canonical.subcategory,
-          });
+          };
+          nextMappings.push(addedRule);
+          touchedRules.push(addedRule);
         }
       }
 
       mappingsRemoved = mappingConfig.mappings.filter(
-        (m) => !seenKeys.has(m.normalizedPayee.trim().toUpperCase())
+        (m) => !seenKeys.has(`${m.pattern.trim().toUpperCase()}|${m.matchType || 'contains'}`)
       ).length;
 
       setMappingConfig({
@@ -898,10 +844,14 @@ export default function App() {
     } else {
       const nextMappings = [...mappingConfig.mappings];
       for (const entry of entries) {
-        const normalizedPayee = entry.normalizedPayee.trim();
-        if (!normalizedPayee) continue;
+        const pattern = entry.pattern.trim();
+        if (!pattern) continue;
+        const matchType = entry.matchType || 'contains';
+        const priority = entry.priority ?? 50;
         const idx = nextMappings.findIndex(
-          (m) => m.normalizedPayee.trim().toUpperCase() === normalizedPayee.toUpperCase()
+          (m) =>
+            m.pattern.trim().toUpperCase() === pattern.toUpperCase() &&
+            (m.matchType || 'contains') === matchType
         );
         const isUnk =
           !entry.category.trim() ||
@@ -919,23 +869,32 @@ export default function App() {
         if (idx >= 0) {
           if (
             nextMappings[idx].category !== canonical.category ||
-            nextMappings[idx].subcategory !== canonical.subcategory
+            nextMappings[idx].subcategory !== canonical.subcategory ||
+            nextMappings[idx].priority !== priority
           ) {
             nextMappings[idx] = {
               ...nextMappings[idx],
+              pattern,
+              matchType,
+              priority,
               category: canonical.category,
               subcategory: canonical.subcategory,
             };
             mappingsUpdated += 1;
           }
+          touchedRules.push(nextMappings[idx]);
         } else {
           mappingsAdded += 1;
-          nextMappings.push({
-            id: `map_${Date.now()}_${mappingsAdded}_${Math.random().toString(36).slice(2, 6)}`,
-            normalizedPayee,
+          const addedRule: PayeeCategoryMapping = {
+            id: `rule_${Date.now()}_${mappingsAdded}_${Math.random().toString(36).slice(2, 6)}`,
+            pattern,
+            matchType,
+            priority,
             category: canonical.category,
             subcategory: canonical.subcategory,
-          });
+          };
+          nextMappings.push(addedRule);
+          touchedRules.push(addedRule);
         }
       }
 
@@ -946,35 +905,17 @@ export default function App() {
       });
     }
 
-    // Clear per-tx manual overrides for any normalized payees updated in bulk
-    const payeeSet = new Set(entries.map((e) => e.normalizedPayee.trim().toUpperCase()));
-    const sortedAliases = [...aliasConfig.rules].sort(
-      (a, b) => a.priority - b.priority || b.pattern.length - a.pattern.length
-    );
-    setRawTransactions((prev) =>
-      prev.map((tx) => {
-        if (!tx.manualCategory) return tx;
-        const matchedAlias = sortedAliases.find((al) => {
-          const pat = al.pattern.trim().toUpperCase();
-          const desc = tx.description.trim().toUpperCase();
-          if (!pat) return false;
-          if (al.matchType === 'exact') return desc === pat;
-          if (al.matchType === 'startsWith') return desc.startsWith(pat);
-          if (al.matchType === 'regex') {
-            try {
-              return new RegExp(al.pattern, al.caseSensitive ? '' : 'i').test(tx.description);
-            } catch {
-              return false;
-            }
-          }
-          return desc.includes(pat);
-        });
-        const resolved = (matchedAlias?.normalizedPayee || tx.description).trim().toUpperCase();
-        return payeeSet.has(resolved)
-          ? { ...tx, manualCategory: undefined, manualSubcategory: undefined }
-          : tx;
-      })
-    );
+    // Clear per-transaction overrides only when an imported rule matches the transaction
+    if (touchedRules.length > 0) {
+      setRawTransactions((prev) =>
+        prev.map((tx) => {
+          if (!tx.manualCategory) return tx;
+          return touchedRules.some((r) => testPatternMatches(r, tx.description))
+            ? { ...tx, manualCategory: undefined, manualSubcategory: undefined }
+            : tx;
+        })
+      );
+    }
 
     return {
       addedCategories,
@@ -983,14 +924,6 @@ export default function App() {
       mappingsUpdated,
       mappingsRemoved,
     };
-  };
-
-  const handleQuickMapNormalizedPayee = (
-    normalizedPayee: string,
-    category: string,
-    subcategory: string
-  ) => {
-    handleBulkApplyMappings([{ normalizedPayee, category, subcategory }]);
   };
 
   const handleManualCategorize = (
@@ -1025,9 +958,25 @@ export default function App() {
     );
   };
 
-  const handleApplyStarterPresets = () => {
-    handleBulkApplyAliases(SAMPLE_STARTER_ALIASES);
-    handleBulkApplyMappings(SAMPLE_STARTER_MAPPINGS);
+  const handleToggleIncludeTransaction = (txId: string, included: boolean) => {
+    setRawTransactions((prev) =>
+      prev.map((tx) =>
+        tx.id === txId ? { ...tx, isPaymentOrCredit: !included } : tx
+      )
+    );
+  };
+
+  const handleToggleIncludeTransactionsBulk = (txIds: string[], included: boolean) => {
+    const idSet = new Set(txIds);
+    setRawTransactions((prev) =>
+      prev.map((tx) =>
+        idSet.has(tx.id) ? { ...tx, isPaymentOrCredit: !included } : tx
+      )
+    );
+  };
+
+  const handleRestoreStarterMappings = () => {
+    handleBulkApplyMappings(DEFAULT_STARTER_MAPPINGS, undefined, { replaceExisting: false });
   };
 
   const handleLoadDemoArchive = () => {
@@ -1041,6 +990,7 @@ export default function App() {
       category: 'ALL',
       subcategory: 'ALL',
       account: 'ALL',
+      inclusion: 'all',
       search: '',
     });
     setActiveSection('overview');
@@ -1055,6 +1005,7 @@ export default function App() {
       category: 'ALL',
       subcategory: 'ALL',
       account: 'ALL',
+      inclusion: 'all',
       search: '',
     });
   };
@@ -1097,16 +1048,7 @@ export default function App() {
     setFolderSyncStatus(null);
     setRawTransactions([]);
     setImportedFiles([]);
-    setAliasConfig({
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      rules: [],
-    });
-    setMappingConfig({
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      mappings: [],
-    });
+    setMappingConfig(createDefaultMappingConfig());
     setScanSettings(DEFAULT_SETTINGS);
     setCategoryConfig(defaultCategories);
     setSelectedYear(2025);
@@ -1117,6 +1059,7 @@ export default function App() {
       category: 'ALL',
       subcategory: 'ALL',
       account: 'ALL',
+      inclusion: 'all',
       search: '',
     });
     setActiveSection('overview');
@@ -1127,11 +1070,10 @@ export default function App() {
     setWorkspaceError(null);
     const payload = {
       format: 'spending-explorer-workspace',
-      version: 1,
+      version: 2,
       savedAt: new Date().toISOString(),
       selectedYear,
       categoryConfig,
-      aliasConfig,
       mappingConfig,
       scanSettings,
       transactions: rawTransactions,
@@ -1157,7 +1099,6 @@ export default function App() {
         format?: string;
         selectedYear?: number;
         categoryConfig?: CategoryConfig;
-        aliasConfig?: PayeeAliasConfig;
         mappingConfig?: MappingConfig;
         scanSettings?: Partial<ScanSettings>;
         transactions?: Transaction[];
@@ -1182,9 +1123,6 @@ export default function App() {
       if (parsed.categoryConfig && Array.isArray(parsed.categoryConfig.categories)) {
         setCategoryConfig(parsed.categoryConfig);
       }
-      if (parsed.aliasConfig && Array.isArray(parsed.aliasConfig.rules)) {
-        setAliasConfig(parsed.aliasConfig);
-      }
       if (parsed.mappingConfig && Array.isArray(parsed.mappingConfig.mappings)) {
         setMappingConfig(parsed.mappingConfig);
       }
@@ -1208,6 +1146,7 @@ export default function App() {
         category: 'ALL',
         subcategory: 'ALL',
         account: 'ALL',
+        inclusion: 'all',
         search: '',
       });
       setActiveSection('overview');
@@ -1217,9 +1156,11 @@ export default function App() {
   };
 
   const handleInspectTransactions = (nextFilter: TransactionFilterState) => {
-    setTxFilter(nextFilter);
+    setTxFilter({
+      ...nextFilter,
+      inclusion: nextFilter.inclusion ?? 'included',
+    });
     setGroupTransactions(false);
-    setMappingMode('transactions');
     setActiveSection('mapping');
   };
 
@@ -1409,9 +1350,9 @@ export default function App() {
                         </p>
                       </div>
                       <div>
-                        <div className="font-semibold text-slate-900">02. Alias &amp; Map Payees</div>
+                        <div className="font-semibold text-slate-900">02. Map Payee Patterns</div>
                         <p className="text-slate-500 mt-1">
-                          Map raw payees to a Payee Alias via <span className="font-mono">payee-aliases.csv</span>, then map each payee to a category in <span className="font-mono">payee-mappings.csv</span>.
+                          Match payees using simple pattern rules in <span className="font-mono">payee-mappings.csv</span> (with starter rules preloaded), or override individual transactions.
                         </p>
                       </div>
                       <div>
@@ -1526,11 +1467,11 @@ export default function App() {
                                 category: UNKNOWN_CATEGORY,
                                 subcategory: 'ALL',
                                 account: 'ALL',
+                                inclusion: 'included',
                                 search: '',
                                 originSection: 'overview',
                               });
                               setGroupTransactions(true);
-                              setMappingMode('transactions');
                               setActiveSection('mapping');
                             }}
                             className="text-xs font-medium text-teal-700 hover:underline whitespace-nowrap"
@@ -1551,6 +1492,24 @@ export default function App() {
                       setSelectedYear(yr);
                       setActiveSection('year');
                     }}
+                  />
+
+                  {/* Category Trend (Stacked Bar Chart with Yearly/Monthly Toggle & Interactive Legend) */}
+                  <CategoryTrendChart
+                    series={monthlyCategorySeries}
+                    selectedYear={selectedYear}
+                    onInspectPeriod={(yr, mo) =>
+                      handleInspectTransactions({
+                        year: yr,
+                        month: mo === null ? 'ALL' : mo,
+                        category: 'ALL',
+                        subcategory: 'ALL',
+                        account: 'ALL',
+                        inclusion: 'included',
+                        search: '',
+                        originSection: 'overview',
+                      })
+                    }
                   />
 
                   {/* Selected Year Quick Category Preview + All-Years Ledger */}
@@ -1694,9 +1653,6 @@ export default function App() {
               transactions={categorizedTransactions}
               categoryConfig={categoryConfig}
               excludePayments={scanSettings.excludePayments}
-              onManualCategorize={handleManualCategorize}
-              onUpdateCategories={setCategoryConfig}
-              onQuickMapNormalizedPayee={handleQuickMapNormalizedPayee}
               onNavigateToMapping={() => {
                 setTxFilter({
                   year: selectedYear,
@@ -1704,11 +1660,11 @@ export default function App() {
                   category: UNKNOWN_CATEGORY,
                   subcategory: 'ALL',
                   account: 'ALL',
+                  inclusion: 'included',
                   search: '',
                   originSection: 'year',
                 });
                 setGroupTransactions(true);
-                setMappingMode('transactions');
                 setActiveSection('mapping');
               }}
               onInspectTransactions={handleInspectTransactions}
@@ -1719,11 +1675,8 @@ export default function App() {
             <MappingWorkbench
               transactions={categorizedTransactions}
               categoryConfig={categoryConfig}
-              aliasConfig={aliasConfig}
               mappingConfig={mappingConfig}
               excludePayments={scanSettings.excludePayments}
-              activeMode={mappingMode}
-              onChangeMode={setMappingMode}
               groupTransactions={groupTransactions}
               onToggleGroupTransactions={setGroupTransactions}
               txFilter={txFilter}
@@ -1735,21 +1688,9 @@ export default function App() {
               }
               onManualCategorize={handleManualCategorize}
               onClearManualCategorize={handleClearManualCategorize}
-              onQuickMapNormalizedPayee={handleQuickMapNormalizedPayee}
-              onAddAlias={handleAddAlias}
-              onUpdateAlias={handleUpdateAlias}
-              onDeleteAlias={handleDeleteAlias}
-              onBulkApplyAliases={handleBulkApplyAliases}
-              onClearAllAliases={() =>
-                setAliasConfig((prev) => ({
-                  ...prev,
-                  updatedAt: new Date().toISOString(),
-                  rules: [],
-                }))
-              }
+              onSavePatternMapping={handleSavePatternMapping}
               onUpdateMapping={handleUpdateMapping}
               onDeleteMapping={handleDeleteMapping}
-              onBulkApplyMappings={handleBulkApplyMappings}
               onClearAllMappings={() =>
                 setMappingConfig((prev) => ({
                   ...prev,
@@ -1757,8 +1698,10 @@ export default function App() {
                   mappings: [],
                 }))
               }
+              onRestoreStarterMappings={handleRestoreStarterMappings}
               onUpdateCategories={setCategoryConfig}
-              onApplyStarterPresets={handleApplyStarterPresets}
+              onToggleIncludeTransaction={handleToggleIncludeTransaction}
+              onToggleIncludeTransactionsBulk={handleToggleIncludeTransactionsBulk}
               onNavigateToData={() => setActiveSection('data')}
             />
           )}
@@ -1767,18 +1710,16 @@ export default function App() {
             <DataSyncView
               transactions={categorizedTransactions}
               categoryConfig={categoryConfig}
-              aliasConfig={aliasConfig}
               mappingConfig={mappingConfig}
               excludePayments={scanSettings.excludePayments}
               invertCsvSigns={scanSettings.invertCsvSigns}
-              onBulkApplyAliases={handleBulkApplyAliases}
               onBulkApplyMappings={handleBulkApplyMappings}
               onUpdateCategories={setCategoryConfig}
               onImportTransactionsCsv={(merged, newFiles) => {
                 setRawTransactions(merged);
                 setImportedFiles(newFiles);
               }}
-              onApplyStarterPresets={handleApplyStarterPresets}
+              onRestoreStarterMappings={handleRestoreStarterMappings}
               onSaveWorkspaceSnapshot={handleSaveWorkspace}
               onOpenWorkspaceSnapshot={() => workspaceFileInputRef.current?.click()}
               localFolderLabel={localFolder?.label || null}
@@ -1850,7 +1791,7 @@ export default function App() {
                 New Workspace (Reset to Default)
               </h2>
               <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                This will clear all locally saved transactions, scanned file history, payee alias rules, category mappings, and scan settings, and restore the default category list.
+                This will clear all locally saved transactions, scanned file history, and scan settings, and restore the default categories and starter retailer pattern mappings.
               </p>
               {localFolder && (
                 <p className="text-xs text-slate-600 mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-md leading-relaxed">

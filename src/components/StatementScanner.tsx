@@ -669,7 +669,7 @@ export const StatementScanner: React.FC<StatementScannerProps> = ({
                     }
                     className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
                   />
-                  Exclude card payments & credits from spending totals
+                  Exclude bill payments &amp; bank transfers from spending totals
                 </label>
 
                 <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">

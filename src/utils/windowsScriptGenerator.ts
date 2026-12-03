@@ -228,7 +228,6 @@ async function extractPdf(fileInfo, pdfjsLib) {
       year: d.year,
       month: d.month,
       description: desc,
-      normalizedMerchant: desc.toUpperCase().replace(/#\\s*\\d+/g, '').replace(/\\s+/g, ' ').trim(),
       amount: amt,
       isPaymentOrCredit: inPayments || /PAYMENT|AUTOPAY/i.test(desc) || amt < 0,
       cardName: fileInfo.cardName,

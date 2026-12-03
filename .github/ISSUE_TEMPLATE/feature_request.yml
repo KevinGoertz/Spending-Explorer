@@ -1,0 +1,31 @@
+name: Feature Request
+description: Suggest an improvement or new capability for Spending Explorer
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the workflow or frustration you want to improve.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: How should it work?
+      description: Describe your ideal experience in Spending Explorer.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area of the App
+      options:
+        - Statement Importer (PDF / CSV / OFX)
+        - Transactions & Pattern Category Mapping
+        - Annual & Category Charts / Breakdowns
+        - Python PDF Extractor CLI
+        - CSV Import / Export & Reports
+        - Windows / Desktop Integration
+        - Other

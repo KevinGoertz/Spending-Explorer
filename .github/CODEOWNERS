@@ -1,0 +1,8 @@
+# Default Code Owners for Spending Explorer.
+# All pull requests modifying any file in the repository require review
+# and approval from a listed Code Owner before merging (when branch
+# protection / repository rulesets are enabled on `main`).
+#
+# TODO: Replace `@YOUR_GITHUB_USERNAME` below with your GitHub username
+# (e.g., `* @kevin-goertz`).
+* @YOUR_GITHUB_USERNAME

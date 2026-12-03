@@ -1,13 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import {
-  ArrowDown,
-  ArrowUp,
-  ArrowUpDown,
-  ChevronDown,
-  ChevronRight,
-  Download,
-  Search,
-} from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react';
 import {
   AnnualSummary,
   CategorizedTransaction,
@@ -20,13 +12,9 @@ import {
   filterActiveSpending,
   formatCompactCurrency,
   formatCurrency,
-  mergeCategoriesIntoConfig,
   UNKNOWN_CATEGORY,
 } from '../utils/categorizer';
-import { downloadTextFile } from '../utils/download';
-import { generateCsvExport } from '../utils/reportGenerator';
 import { CategoryPieChart } from './CategoryPieChart';
-import { CategoryCombobox } from './CategoryCombobox';
 
 const MONTH_NAMES = [
   'January',
@@ -43,6 +31,15 @@ const MONTH_NAMES = [
   'December',
 ];
 
+function formatExactCurrency(amount: number): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(Object.is(amount, -0) ? 0 : amount);
+}
+
 interface YearBreakdownViewProps {
   selectedYear: number;
   onSelectYear: (year: number) => void;
@@ -50,16 +47,11 @@ interface YearBreakdownViewProps {
   transactions: CategorizedTransaction[];
   categoryConfig: CategoryConfig;
   excludePayments: boolean;
-  onManualCategorize: (txId: string, category: string, subcategory: string) => void;
-  onUpdateCategories: (next: CategoryConfig) => void;
-  onQuickMapNormalizedPayee: (
-    normalizedPayee: string,
-    category: string,
-    subcategory: string
-  ) => void;
   onNavigateToMapping: () => void;
   onInspectTransactions: (filter: TransactionFilterState) => void;
 }
+
+const SUB_TX_PREVIEW_LIMIT = 50;
 
 export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
   selectedYear,
@@ -68,29 +60,19 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
   transactions,
   categoryConfig,
   excludePayments,
-  onManualCategorize,
-  onUpdateCategories,
-  onQuickMapNormalizedPayee,
   onNavigateToMapping,
   onInspectTransactions,
 }) => {
   const [selectedMonth, setSelectedMonth] = useState<number | 'ALL'>('ALL');
+  const [treeMonth, setTreeMonth] = useState<number | 'ALL'>('ALL');
   const [expandedCategories, setExpandedCategories] = useState<Set<string>>(
     () => new Set(categoryConfig.categories.map((c) => c.name).concat(UNKNOWN_CATEGORY))
   );
+  const [expandedSubcategories, setExpandedSubcategories] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [showAllSubTx, setShowAllSubTx] = useState<Set<string>>(() => new Set());
   const [filterCategory, setFilterCategory] = useState<string>('ALL');
-  const [filterSubcategory, setFilterSubcategory] = useState<string>('ALL');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [onlyUnknown, setOnlyUnknown] = useState(false);
-  const [ledgerSort, setLedgerSort] = useState<
-    'date-desc' | 'date-asc' | 'amount-desc' | 'amount-asc' | 'merchant-asc'
-  >('date-desc');
-  const [inlineNewCatTxId, setInlineNewCatTxId] = useState<string | null>(null);
-  const [inlineCatInput, setInlineCatInput] = useState('');
-  const [inlineCatSubInput, setInlineCatSubInput] = useState('');
-  const [inlineNewSubTxId, setInlineNewSubTxId] = useState<string | null>(null);
-  const [inlineSubTargetCat, setInlineSubTargetCat] = useState('');
-  const [inlineSubInput, setInlineSubInput] = useState('');
 
   const years = useMemo(
     () => annualSummaries.map((a) => a.year).sort((a, b) => b - a),
@@ -105,6 +87,12 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
       ? `${selectedYear}`
       : `${MONTH_NAMES[selectedMonth - 1].slice(0, 3)} ${selectedYear}`;
 
+  const treeActiveMonthNum = treeMonth === 'ALL' ? null : treeMonth;
+  const treePeriodLabel =
+    treeMonth === 'ALL'
+      ? `${selectedYear}`
+      : `${MONTH_NAMES[treeMonth - 1].slice(0, 3)} ${selectedYear}`;
+
   const categoryBreakdown = useMemo(
     () =>
       computeYearCategoryBreakdown(
@@ -114,6 +102,22 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
         activeMonthNum
       ),
     [transactions, selectedYear, excludePayments, activeMonthNum]
+  );
+
+  const treeBreakdown = useMemo(
+    () =>
+      computeYearCategoryBreakdown(
+        transactions,
+        selectedYear,
+        excludePayments,
+        treeActiveMonthNum
+      ),
+    [transactions, selectedYear, excludePayments, treeActiveMonthNum]
+  );
+
+  const treePeriodTotal = useMemo(
+    () => treeBreakdown.reduce((sum, c) => sum + c.totalSpend, 0),
+    [treeBreakdown]
   );
 
   const monthly = useMemo(
@@ -133,6 +137,25 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
       (tx) => tx.year === selectedYear && (activeMonthNum === null || tx.month === activeMonthNum)
     );
   }, [activeAllTransactions, selectedYear, activeMonthNum]);
+
+  const txBySubcategory = useMemo(() => {
+    const map = new Map<string, CategorizedTransaction[]>();
+    for (const tx of activeAllTransactions) {
+      if (tx.year !== selectedYear) continue;
+      if (treeActiveMonthNum !== null && tx.month !== treeActiveMonthNum) continue;
+      const key = `${tx.category}\u0000${tx.subcategory}`;
+      const list = map.get(key);
+      if (list) {
+        list.push(tx);
+      } else {
+        map.set(key, [tx]);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => b.amount - a.amount || b.date.localeCompare(a.date));
+    }
+    return map;
+  }, [activeAllTransactions, selectedYear, treeActiveMonthNum]);
 
   const periodStats = useMemo(() => {
     let totalSpend = 0;
@@ -157,7 +180,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
       { name: string; total: number; count: number; category: string; subcategory: string }
     >();
     for (const tx of periodTransactions) {
-      const key = tx.normalizedMerchant || tx.description;
+      const key = tx.matchedPattern || tx.description;
       const cur = map.get(key) || {
         name: key,
         total: 0,
@@ -191,46 +214,6 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
   }, [periodTransactions]);
 
-  const filteredLedger = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = periodTransactions.filter((tx) => {
-      if (onlyUnknown && tx.category !== UNKNOWN_CATEGORY) return false;
-      if (filterCategory !== 'ALL' && tx.category !== filterCategory) return false;
-      if (filterSubcategory !== 'ALL' && tx.subcategory !== filterSubcategory) return false;
-      if (
-        q &&
-        !tx.description.toLowerCase().includes(q) &&
-        !tx.normalizedMerchant.toLowerCase().includes(q) &&
-        !tx.cardName.toLowerCase().includes(q) &&
-        !(tx.accountName || '').toLowerCase().includes(q) &&
-        !(tx.accountNumber || '').toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
-
-    return [...list].sort((a, b) => {
-      switch (ledgerSort) {
-        case 'amount-desc':
-          return b.amount - a.amount || b.date.localeCompare(a.date);
-        case 'amount-asc':
-          return a.amount - b.amount || b.date.localeCompare(a.date);
-        case 'date-asc':
-          return a.date.localeCompare(b.date) || b.amount - a.amount;
-        case 'merchant-asc':
-          return (
-            (a.normalizedMerchant || a.description).localeCompare(
-              b.normalizedMerchant || b.description
-            ) || b.amount - a.amount
-          );
-        case 'date-desc':
-        default:
-          return b.date.localeCompare(a.date) || b.amount - a.amount;
-      }
-    });
-  }, [periodTransactions, onlyUnknown, filterCategory, filterSubcategory, searchQuery, ledgerSort]);
-
   const toggleCategory = (catName: string) => {
     setExpandedCategories((prev) => {
       const next = new Set(prev);
@@ -240,53 +223,19 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
     });
   };
 
-  const handleSaveLedgerNewCategory = (txId: string) => {
-    const catName = inlineCatInput.trim();
-    if (!catName || catName.toLowerCase() === UNKNOWN_CATEGORY.toLowerCase()) return;
-    const subName = inlineCatSubInput.trim() || 'General';
-
-    const { next } = mergeCategoriesIntoConfig(categoryConfig, [
-      { category: catName, subcategory: subName },
-    ]);
-    onUpdateCategories(next);
-
-    const canonicalCat =
-      next.categories.find((c) => c.name.toLowerCase() === catName.toLowerCase())?.name ||
-      catName;
-    const canonicalObj = next.categories.find((c) => c.name === canonicalCat);
-    const canonicalSub =
-      canonicalObj?.subcategories.find((s) => s.toLowerCase() === subName.toLowerCase()) ||
-      canonicalObj?.subcategories[0] ||
-      subName;
-
-    onManualCategorize(txId, canonicalCat, canonicalSub);
-    setInlineNewCatTxId(null);
-    setInlineCatInput('');
-    setInlineCatSubInput('');
+  const toggleSubcategory = (subKey: string) => {
+    setExpandedSubcategories((prev) => {
+      const next = new Set(prev);
+      if (next.has(subKey)) next.delete(subKey);
+      else next.add(subKey);
+      return next;
+    });
   };
 
-  const handleSaveLedgerNewSubcategory = (txId: string, targetCatName: string) => {
-    const cleanCat = targetCatName.trim();
-    const subName = inlineSubInput.trim();
-    if (!cleanCat || cleanCat.toLowerCase() === UNKNOWN_CATEGORY.toLowerCase()) return;
-    if (!subName || subName.toLowerCase() === 'unknown') return;
-
-    const { next } = mergeCategoriesIntoConfig(categoryConfig, [
-      { category: cleanCat, subcategory: subName },
-    ]);
-    onUpdateCategories(next);
-
-    const catObj = next.categories.find(
-      (c) => c.name.toLowerCase() === cleanCat.toLowerCase()
-    );
-    const canonicalCat = catObj?.name || cleanCat;
-    const canonicalSub =
-      catObj?.subcategories.find((s) => s.toLowerCase() === subName.toLowerCase()) || subName;
-
-    onManualCategorize(txId, canonicalCat, canonicalSub);
-    setInlineNewSubTxId(null);
-    setInlineSubTargetCat('');
-    setInlineSubInput('');
+  const handleSelectPageMonth = (nextMonth: number | 'ALL') => {
+    setSelectedMonth(nextMonth);
+    setTreeMonth(nextMonth);
+    setFilterCategory('ALL');
   };
 
   const mappedPct =
@@ -305,7 +254,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
               : `${MONTH_NAMES[selectedMonth - 1]} ${selectedYear} Spending Breakdown`}
           </h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            Category, subcategory, monthly cadence, and transaction-level detail for {periodLabel}.
+            Category, subcategory, monthly cadence, and account breakdown for {periodLabel}.
           </p>
         </div>
 
@@ -320,7 +269,6 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
               onChange={(e) => {
                 onSelectYear(Number(e.target.value));
                 setFilterCategory('ALL');
-                setFilterSubcategory('ALL');
               }}
               className="px-3 py-2 text-sm font-mono font-semibold bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
             >
@@ -341,9 +289,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
               value={selectedMonth}
               onChange={(e) => {
                 const val = e.target.value;
-                setSelectedMonth(val === 'ALL' ? 'ALL' : Number(val));
-                setFilterCategory('ALL');
-                setFilterSubcategory('ALL');
+                handleSelectPageMonth(val === 'ALL' ? 'ALL' : Number(val));
               }}
               className="px-3 py-2 text-sm font-medium bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
             >
@@ -359,16 +305,32 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
           {selectedMonth !== 'ALL' && (
             <button
               type="button"
-              onClick={() => {
-                setSelectedMonth('ALL');
-                setFilterCategory('ALL');
-                setFilterSubcategory('ALL');
-              }}
+              onClick={() => handleSelectPageMonth('ALL')}
               className="px-2.5 py-2 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md whitespace-nowrap"
             >
               Full {selectedYear}
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() =>
+              onInspectTransactions({
+                year: selectedYear,
+                month: selectedMonth,
+                category: filterCategory,
+                subcategory: 'ALL',
+                account: 'ALL',
+                inclusion: 'included',
+                search: '',
+                originSection: 'year',
+              })
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md transition-colors whitespace-nowrap"
+          >
+            <span>Open Transactions</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
 
@@ -447,46 +409,75 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
         selectedCategory={filterCategory}
         onSelectCategory={(cat) => {
           setFilterCategory(cat);
-          setFilterSubcategory('ALL');
+          if (cat !== 'ALL') {
+            setExpandedCategories((prev) => new Set(prev).add(cat));
+          }
         }}
       />
 
-      {/* Category/Subcategory Breakdown + Monthly Distribution */}
+      {/* Category/Subcategory Expandable Tree + Monthly Distribution */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         <div className="xl:col-span-2 bg-white border border-slate-200 rounded-lg p-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900">
-                  Spending by Category & Subcategory ({periodLabel})
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Click any category or subcategory to inspect all included transactions.
-                </p>
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Spending by Category & Subcategory ({treePeriodLabel})
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Expand categories and subcategories to inspect individual transactions inline.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="tree-month-filter"
+                  className="text-[11px] font-medium text-slate-600"
+                >
+                  Month
+                </label>
+                <select
+                  id="tree-month-filter"
+                  value={treeMonth}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setTreeMonth(val === 'ALL' ? 'ALL' : Number(val));
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-medium bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
+                >
+                  <option value="ALL">All Months ({selectedYear})</option>
+                  {monthly.map((m) => (
+                    <option key={m.month} value={m.month}>
+                      {MONTH_NAMES[m.month - 1]} ({m.count} tx)
+                    </option>
+                  ))}
+                </select>
               </div>
-              {(filterCategory !== 'ALL' || filterSubcategory !== 'ALL') && (
+
+              {filterCategory !== 'ALL' && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setFilterCategory('ALL');
-                    setFilterSubcategory('ALL');
-                  }}
-                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors whitespace-nowrap"
+                  onClick={() => setFilterCategory('ALL')}
+                  className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
                 >
-                  Clear Category Filter
+                  Clear Category Highlight
                 </button>
               )}
             </div>
+          </div>
 
-            {categoryBreakdown.length === 0 ? (
-              <div className="py-12 text-center text-sm text-slate-500">
-                No spending transactions recorded for {periodLabel}.
-              </div>
-            ) : (
+          {treeBreakdown.length === 0 ? (
+            <div className="py-12 text-center text-sm text-slate-500">
+              No spending transactions recorded for {treePeriodLabel}.
+            </div>
+          ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 text-xs text-slate-500">
-                    <th className="text-left font-medium py-2.5 pr-4">Category / Subcategory</th>
+                    <th className="text-left font-medium py-2.5 pr-4">
+                      Category / Subcategory
+                    </th>
                     <th className="text-right font-medium py-2.5 px-3">Count</th>
                     <th className="text-right font-medium py-2.5 px-3">Share</th>
                     <th className="text-left font-medium py-2.5 px-3 w-32 hidden sm:table-cell">
@@ -496,57 +487,62 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {categoryBreakdown.map((cat) => {
-                    const isExpanded = expandedCategories.has(cat.category);
+                  {treeBreakdown.map((cat) => {
+                    const isCatExpanded = expandedCategories.has(cat.category);
                     const isUnknown = cat.category === UNKNOWN_CATEGORY;
-                    const isSelectedCat =
-                      filterCategory === cat.category && filterSubcategory === 'ALL';
-
-                    const openCategoryTransactions = () => {
-                      onInspectTransactions({
-                        year: selectedYear,
-                        month: selectedMonth,
-                        category: cat.category,
-                        subcategory: 'ALL',
-                        account: 'ALL',
-                        search: '',
-                        originSection: 'year',
-                      });
-                    };
+                    const isSelectedCat = filterCategory === cat.category;
 
                     return (
                       <React.Fragment key={cat.category}>
                         <tr
-                          onClick={openCategoryTransactions}
-                          title={`View all ${cat.transactionCount} transactions in ${cat.category}`}
+                          onClick={() => toggleCategory(cat.category)}
                           className={`group border-b border-slate-100 transition-colors cursor-pointer ${
-                            isSelectedCat ? 'bg-teal-50/70' : 'bg-slate-50/60 hover:bg-teal-50/60'
+                            isSelectedCat
+                              ? 'bg-teal-50/70'
+                              : 'bg-slate-50/60 hover:bg-slate-100/70'
                           }`}
                         >
                           <td className="py-2.5 pr-4">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className="p-0.5 text-slate-500 group-hover:text-slate-900 rounded shrink-0"
+                                  aria-hidden="true"
+                                >
+                                  {isCatExpanded ? (
+                                    <ChevronDown className="w-4 h-4" />
+                                  ) : (
+                                    <ChevronRight className="w-4 h-4" />
+                                  )}
+                                </span>
+                                <span
+                                  className={`font-semibold text-left truncate ${
+                                    isUnknown ? 'text-amber-800' : 'text-slate-900'
+                                  }`}
+                                >
+                                  {cat.category}
+                                </span>
+                              </div>
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  toggleCategory(cat.category);
+                                  onInspectTransactions({
+                                    year: selectedYear,
+                                    month: treeMonth,
+                                    category: cat.category,
+                                    subcategory: 'ALL',
+                                    account: 'ALL',
+                                    inclusion: 'included',
+                                    search: '',
+                                    originSection: 'year',
+                                  });
                                 }}
-                                className="p-0.5 text-slate-500 hover:text-slate-900 rounded"
-                                aria-label={`Toggle ${cat.category} subcategories`}
+                                title={`Open ${cat.category} in Transactions`}
+                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 px-1.5 py-0.5 text-[11px] font-medium text-teal-700 hover:underline rounded whitespace-nowrap shrink-0 transition-opacity"
                               >
-                                {isExpanded ? (
-                                  <ChevronDown className="w-4 h-4" />
-                                ) : (
-                                  <ChevronRight className="w-4 h-4" />
-                                )}
+                                Transactions →
                               </button>
-                              <span
-                                className={`font-semibold text-left group-hover:underline ${
-                                  isUnknown ? 'text-amber-800' : 'text-slate-900'
-                                }`}
-                              >
-                                {cat.category}
-                              </span>
                             </div>
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono text-xs text-slate-600 tabular-nums">
@@ -561,7 +557,9 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                                 className={`h-full ${
                                   isUnknown ? 'bg-amber-500' : 'bg-teal-700'
                                 }`}
-                                style={{ width: `${Math.min(100, Math.max(2, cat.pctOfYear))}%` }}
+                                style={{
+                                  width: `${Math.min(100, Math.max(2, cat.pctOfYear))}%`,
+                                }}
                               />
                             </div>
                           </td>
@@ -574,55 +572,198 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                           </td>
                         </tr>
 
-                        {isExpanded &&
+                        {isCatExpanded &&
                           cat.subcategories.map((sub) => {
-                            const isSubSelected =
-                              filterCategory === cat.category &&
-                              filterSubcategory === sub.subcategory;
+                            const subKey = `${cat.category}\u0000${sub.subcategory}`;
+                            const isSubExpanded = expandedSubcategories.has(subKey);
+                            const subTransactions = txBySubcategory.get(subKey) || [];
+                            const showingAllForSub = showAllSubTx.has(subKey);
+                            const visibleSubTx = showingAllForSub
+                              ? subTransactions
+                              : subTransactions.slice(0, SUB_TX_PREVIEW_LIMIT);
+
                             return (
-                              <tr
-                                key={`${cat.category}-${sub.subcategory}`}
-                                onClick={() =>
-                                  onInspectTransactions({
-                                    year: selectedYear,
-                                    month: selectedMonth,
-                                    category: cat.category,
-                                    subcategory: sub.subcategory,
-                                    account: 'ALL',
-                                    search: '',
-                                    originSection: 'year',
-                                  })
-                                }
-                                title={`View all ${sub.transactionCount} transactions in ${cat.category} / ${sub.subcategory}`}
-                                className={`group border-b border-slate-100 cursor-pointer transition-colors ${
-                                  isSubSelected ? 'bg-teal-50' : 'hover:bg-teal-50/50'
-                                }`}
-                              >
-                                <td className="py-2 pr-4 pl-9 text-slate-600 text-xs group-hover:text-teal-900 group-hover:underline">
-                                  {sub.subcategory}
-                                </td>
-                                <td className="py-2 px-3 text-right font-mono text-xs text-slate-500 tabular-nums">
-                                  {sub.transactionCount.toLocaleString()}
-                                </td>
-                                <td className="py-2 px-3 text-right font-mono text-xs text-slate-500 tabular-nums">
-                                  {sub.pctOfYear.toFixed(1)}%
-                                </td>
-                                <td className="py-2 px-3 hidden sm:table-cell">
-                                  <div className="w-full h-1.5 bg-slate-100 rounded-xs overflow-hidden">
-                                    <div
-                                      className={`h-full ${
-                                        isUnknown ? 'bg-amber-400' : 'bg-slate-400'
-                                      }`}
-                                      style={{
-                                        width: `${Math.min(100, Math.max(1.5, sub.pctOfYear))}%`,
-                                      }}
-                                    />
-                                  </div>
-                                </td>
-                                <td className="py-2 pl-3 text-right font-mono text-xs text-slate-700 tabular-nums">
-                                  {formatCurrency(sub.totalSpend)}
-                                </td>
-                              </tr>
+                              <React.Fragment key={subKey}>
+                                <tr
+                                  onClick={() => toggleSubcategory(subKey)}
+                                  className={`group border-b border-slate-100 cursor-pointer transition-colors ${
+                                    isSubExpanded ? 'bg-slate-50/70' : 'hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <td className="py-2 pr-4 pl-6">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span
+                                          className="p-0.5 text-slate-400 group-hover:text-slate-700 rounded shrink-0"
+                                          aria-hidden="true"
+                                        >
+                                          {isSubExpanded ? (
+                                            <ChevronDown className="w-3.5 h-3.5" />
+                                          ) : (
+                                            <ChevronRight className="w-3.5 h-3.5" />
+                                          )}
+                                        </span>
+                                        <span className="text-slate-700 text-xs font-medium truncate">
+                                          {sub.subcategory}
+                                        </span>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onInspectTransactions({
+                                            year: selectedYear,
+                                            month: treeMonth,
+                                            category: cat.category,
+                                            subcategory: sub.subcategory,
+                                            account: 'ALL',
+                                            inclusion: 'included',
+                                            search: '',
+                                            originSection: 'year',
+                                          });
+                                        }}
+                                        title={`Open ${sub.subcategory} in Transactions`}
+                                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 px-1.5 py-0.5 text-[11px] font-medium text-teal-700 hover:underline rounded whitespace-nowrap shrink-0 transition-opacity"
+                                      >
+                                        Transactions →
+                                      </button>
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 text-right font-mono text-xs text-slate-500 tabular-nums">
+                                    {sub.transactionCount.toLocaleString()}
+                                  </td>
+                                  <td className="py-2 px-3 text-right font-mono text-xs text-slate-500 tabular-nums">
+                                    {sub.pctOfYear.toFixed(1)}%
+                                  </td>
+                                  <td className="py-2 px-3 hidden sm:table-cell">
+                                    <div className="w-full h-1.5 bg-slate-100 rounded-xs overflow-hidden">
+                                      <div
+                                        className={`h-full ${
+                                          isUnknown ? 'bg-amber-400' : 'bg-slate-400'
+                                        }`}
+                                        style={{
+                                          width: `${Math.min(100, Math.max(1.5, sub.pctOfYear))}%`,
+                                        }}
+                                      />
+                                    </div>
+                                  </td>
+                                  <td className="py-2 pl-3 text-right font-mono text-xs text-slate-700 tabular-nums">
+                                    {formatCurrency(sub.totalSpend)}
+                                  </td>
+                                </tr>
+
+                                {isSubExpanded &&
+                                  visibleSubTx.map((tx) => {
+                                    const txPctOfPeriod =
+                                      treePeriodTotal !== 0
+                                        ? (tx.amount / treePeriodTotal) * 100
+                                        : 0;
+                                    const txPctOfSub =
+                                      sub.totalSpend !== 0
+                                        ? (tx.amount / sub.totalSpend) * 100
+                                        : 0;
+                                    const shareText =
+                                      Math.abs(txPctOfPeriod) > 0 &&
+                                      Math.abs(txPctOfPeriod) < 0.05
+                                        ? `${txPctOfPeriod.toFixed(2)}%`
+                                        : `${txPctOfPeriod.toFixed(1)}%`;
+
+                                    return (
+                                      <tr
+                                        key={tx.id}
+                                        onClick={() =>
+                                          onInspectTransactions({
+                                            year: selectedYear,
+                                            month: treeMonth,
+                                            category: cat.category,
+                                            subcategory: sub.subcategory,
+                                            account: 'ALL',
+                                            inclusion: 'included',
+                                            search: tx.description,
+                                            originSection: 'year',
+                                          })
+                                        }
+                                        title={`Click to open in Transactions (${txPctOfSub.toFixed(
+                                          1
+                                        )}% of ${sub.subcategory})`}
+                                        className="border-b border-slate-100/80 bg-white hover:bg-teal-50/40 cursor-pointer transition-colors"
+                                      >
+                                        <td className="py-1.5 pr-4 pl-11 max-w-[300px]">
+                                          <div className="flex items-center gap-2.5 min-w-0">
+                                            <span className="font-mono text-[11px] text-slate-500 whitespace-nowrap tabular-nums shrink-0">
+                                              {tx.date}
+                                            </span>
+                                            <span
+                                              className="font-mono text-xs text-slate-800 truncate"
+                                              title={tx.description}
+                                            >
+                                              {tx.description}
+                                            </span>
+                                            {tx.amount < 0 && (
+                                              <span className="text-[10px] font-medium text-emerald-700 shrink-0">
+                                                Refund
+                                              </span>
+                                            )}
+                                          </div>
+                                        </td>
+                                        <td className="py-1.5 px-3 text-right font-mono text-[11px] text-slate-400 tabular-nums">
+                                          —
+                                        </td>
+                                        <td
+                                          className="py-1.5 px-3 text-right font-mono text-[11px] text-slate-500 tabular-nums whitespace-nowrap"
+                                          title={`${txPctOfSub.toFixed(1)}% of ${sub.subcategory}`}
+                                        >
+                                          {shareText}
+                                        </td>
+                                        <td className="py-1.5 px-3 hidden sm:table-cell">
+                                          <div className="w-full h-1.5 bg-slate-100 rounded-xs overflow-hidden">
+                                            {tx.amount > 0 && (
+                                              <div
+                                                className={`h-full ${
+                                                  isUnknown ? 'bg-amber-300' : 'bg-slate-300'
+                                                }`}
+                                                style={{
+                                                  width: `${Math.min(
+                                                    100,
+                                                    Math.max(1, txPctOfPeriod)
+                                                  )}%`,
+                                                }}
+                                              />
+                                            )}
+                                          </div>
+                                        </td>
+                                        <td
+                                          className={`py-1.5 pl-3 text-right font-mono text-xs tabular-nums whitespace-nowrap ${
+                                            tx.amount < 0
+                                              ? 'text-emerald-700'
+                                              : 'text-slate-700'
+                                          }`}
+                                        >
+                                          {formatExactCurrency(tx.amount)}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+
+                                {isSubExpanded &&
+                                  !showingAllForSub &&
+                                  subTransactions.length > SUB_TX_PREVIEW_LIMIT && (
+                                    <tr className="border-b border-slate-100 bg-slate-50/40">
+                                      <td colSpan={5} className="py-1.5 pl-11 pr-3 text-xs">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setShowAllSubTx((prev) => new Set(prev).add(subKey))
+                                          }
+                                          className="text-teal-700 hover:underline font-medium"
+                                        >
+                                          Show all {subTransactions.length.toLocaleString()}{' '}
+                                          transactions in {sub.subcategory}
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  )}
+                              </React.Fragment>
                             );
                           })}
                       </React.Fragment>
@@ -634,7 +775,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
           )}
         </div>
 
-        {/* Right Column: Monthly Cadence & Top Merchants */}
+        {/* Right Column: Monthly Cadence, Accounts & Top Merchants */}
         <div className="space-y-6">
           <div className="bg-white border border-slate-200 rounded-lg p-5">
             <div className="flex items-center justify-between gap-2 mb-3">
@@ -644,11 +785,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
               {selectedMonth !== 'ALL' && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setSelectedMonth('ALL');
-                    setFilterCategory('ALL');
-                    setFilterSubcategory('ALL');
-                  }}
+                  onClick={() => handleSelectPageMonth('ALL')}
                   className="text-[11px] font-medium text-teal-700 hover:underline"
                 >
                   All months
@@ -663,11 +800,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                   <button
                     key={m.month}
                     type="button"
-                    onClick={() => {
-                      setSelectedMonth(isActiveMonth ? 'ALL' : m.month);
-                      setFilterCategory('ALL');
-                      setFilterSubcategory('ALL');
-                    }}
+                    onClick={() => handleSelectPageMonth(isActiveMonth ? 'ALL' : m.month)}
                     className={`w-full grid grid-cols-[36px_1fr_80px] items-center gap-2 text-xs px-1.5 py-1 rounded transition-colors text-left ${
                       isActiveMonth
                         ? 'bg-teal-50 ring-1 ring-teal-600/30'
@@ -719,6 +852,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                         category: 'ALL',
                         subcategory: 'ALL',
                         account: acct.label,
+                        inclusion: 'included',
                         search: '',
                         originSection: 'year',
                       })
@@ -762,6 +896,7 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
                         category: 'ALL',
                         subcategory: 'ALL',
                         account: 'ALL',
+                        inclusion: 'included',
                         search: m.name,
                         originSection: 'year',
                       })
@@ -783,344 +918,6 @@ export const YearBreakdownView: React.FC<YearBreakdownViewProps> = ({
             )}
           </div>
         </div>
-      </div>
-
-      {/* Transaction Ledger for Selected Period */}
-      <div className="bg-white border border-slate-200 rounded-lg p-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900">
-              {periodLabel} Transaction Ledger
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-              Showing {filteredLedger.length.toLocaleString()} of {periodTransactions.length.toLocaleString()} transactions
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search merchant or card..."
-                className="pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600 w-52"
-              />
-            </div>
-
-            <select
-              aria-label="Sort transaction ledger"
-              value={ledgerSort}
-              onChange={(e) =>
-                setLedgerSort(
-                  e.target.value as
-                    | 'date-desc'
-                    | 'date-asc'
-                    | 'amount-desc'
-                    | 'amount-asc'
-                    | 'merchant-asc'
-                )
-              }
-              className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-600"
-            >
-              <option value="date-desc">Sort: Date (Newest First)</option>
-              <option value="date-asc">Sort: Date (Oldest First)</option>
-              <option value="amount-desc">Sort: Amount (Largest First)</option>
-              <option value="amount-asc">Sort: Amount (Smallest First)</option>
-              <option value="merchant-asc">Sort: Merchant (A–Z)</option>
-            </select>
-
-            <button
-              type="button"
-              onClick={() => setOnlyUnknown((v) => !v)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                onlyUnknown
-                  ? 'bg-amber-50 border-amber-300 text-amber-800'
-                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              {onlyUnknown ? 'Showing Unknown Only' : 'Filter Unknown Only'}
-            </button>
-
-            <button
-              type="button"
-              disabled={filteredLedger.length === 0}
-              onClick={() => {
-                const csv = generateCsvExport(filteredLedger);
-                const slug =
-                  selectedMonth === 'ALL'
-                    ? `${selectedYear}`
-                    : `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
-                downloadTextFile(csv, `transactions-${slug}.csv`, 'text/csv');
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export View (.csv)
-            </button>
-
-            <button
-              type="button"
-              disabled={activeAllTransactions.length === 0}
-              onClick={() => {
-                const csv = generateCsvExport(activeAllTransactions);
-                downloadTextFile(csv, 'all-transactions-categorized.csv', 'text/csv');
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Export All (.csv)
-            </button>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto max-h-[460px] overflow-y-auto border border-slate-200 rounded-md">
-          <table className="w-full text-xs border-collapse">
-            <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 z-10">
-              <tr>
-                <th className="text-left font-medium py-2.5 px-3">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setLedgerSort((prev) => (prev === 'date-desc' ? 'date-asc' : 'date-desc'))
-                    }
-                    className="inline-flex items-center gap-1 hover:text-slate-900"
-                  >
-                    <span>Date</span>
-                    {ledgerSort === 'date-desc' ? (
-                      <ArrowDown className="w-3 h-3 text-teal-700" />
-                    ) : ledgerSort === 'date-asc' ? (
-                      <ArrowUp className="w-3 h-3 text-teal-700" />
-                    ) : (
-                      <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                    )}
-                  </button>
-                </th>
-                <th className="text-left font-medium py-2.5 px-3">
-                  <button
-                    type="button"
-                    onClick={() => setLedgerSort('merchant-asc')}
-                    className="inline-flex items-center gap-1 hover:text-slate-900"
-                  >
-                    <span>Merchant / Description</span>
-                    {ledgerSort === 'merchant-asc' ? (
-                      <ArrowUp className="w-3 h-3 text-teal-700" />
-                    ) : (
-                      <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                    )}
-                  </button>
-                </th>
-                <th className="text-left font-medium py-2.5 px-3">Card</th>
-                <th className="text-left font-medium py-2.5 px-3">Category / Subcategory</th>
-                <th className="text-right font-medium py-2.5 px-3">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setLedgerSort((prev) =>
-                        prev === 'amount-desc' ? 'amount-asc' : 'amount-desc'
-                      )
-                    }
-                    className="inline-flex items-center justify-end gap-1 hover:text-slate-900 ml-auto"
-                  >
-                    <span>Amount</span>
-                    {ledgerSort === 'amount-desc' ? (
-                      <ArrowDown className="w-3 h-3 text-teal-700" />
-                    ) : ledgerSort === 'amount-asc' ? (
-                      <ArrowUp className="w-3 h-3 text-teal-700" />
-                    ) : (
-                      <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                    )}
-                  </button>
-                </th>
-                <th className="text-right font-medium py-2.5 px-3">Quick Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {filteredLedger.slice(0, 250).map((tx) => {
-                return (
-                  <tr key={tx.id} className="hover:bg-slate-50">
-                    <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap tabular-nums">
-                      {tx.date}
-                    </td>
-                    <td className="py-2 px-3 max-w-xs">
-                      <div
-                        className="font-medium text-slate-900 truncate"
-                        title={tx.normalizedMerchant || tx.description}
-                      >
-                        {tx.normalizedMerchant || tx.description}
-                      </div>
-                      <div className="text-[11px] text-slate-400 truncate" title={tx.description}>
-                        {tx.normalizedMerchant &&
-                        tx.normalizedMerchant !== tx.description
-                          ? `${tx.description} · ${tx.sourceFile}`
-                          : tx.sourceFile}
-                      </div>
-                    </td>
-                    <td className="py-2 px-3 text-slate-600 max-w-[180px]">
-                      <div className="truncate font-medium text-slate-700" title={tx.accountName || tx.cardName}>
-                        {tx.accountName || tx.cardName}
-                      </div>
-                      {tx.accountNumber && (
-                        <div className="text-[10px] font-mono text-slate-400 truncate">
-                          {tx.accountNumber}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2 px-3">
-                      {inlineNewCatTxId === tx.id ? (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <input
-                            type="text"
-                            autoFocus
-                            value={inlineCatInput}
-                            onChange={(e) => setInlineCatInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                handleSaveLedgerNewCategory(tx.id);
-                              } else if (e.key === 'Escape') {
-                                setInlineNewCatTxId(null);
-                              }
-                            }}
-                            placeholder="New category..."
-                            className="px-2 py-1 text-xs bg-white border border-teal-500 rounded w-36 focus:outline-none"
-                          />
-                          <input
-                            type="text"
-                            value={inlineCatSubInput}
-                            onChange={(e) => setInlineCatSubInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                handleSaveLedgerNewCategory(tx.id);
-                              } else if (e.key === 'Escape') {
-                                setInlineNewCatTxId(null);
-                              }
-                            }}
-                            placeholder="Subcategory (General)"
-                            className="px-2 py-1 text-xs bg-white border border-slate-300 rounded w-36 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleSaveLedgerNewCategory(tx.id)}
-                            className="px-2 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
-                          >
-                            Save
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setInlineNewCatTxId(null)}
-                            className="px-2 py-1 text-[11px] text-slate-600 hover:text-slate-900"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : inlineNewSubTxId === tx.id ? (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <select
-                            aria-label="Select existing category for new subcategory"
-                            value={inlineSubTargetCat}
-                            onChange={(e) => setInlineSubTargetCat(e.target.value)}
-                            className="px-2 py-1 text-xs bg-white border border-slate-300 rounded max-w-[160px] focus:outline-none focus:ring-1 focus:ring-teal-600"
-                          >
-                            {categoryConfig.categories.map((c) => (
-                              <option key={c.id} value={c.name}>
-                                {c.name}
-                              </option>
-                            ))}
-                          </select>
-                          <span className="text-slate-400">/</span>
-                          <input
-                            type="text"
-                            autoFocus
-                            value={inlineSubInput}
-                            onChange={(e) => setInlineSubInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                handleSaveLedgerNewSubcategory(tx.id, inlineSubTargetCat);
-                              } else if (e.key === 'Escape') {
-                                setInlineNewSubTxId(null);
-                              }
-                            }}
-                            placeholder="New subcategory..."
-                            className="px-2 py-1 text-xs bg-white border border-teal-500 rounded w-36 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleSaveLedgerNewSubcategory(tx.id, inlineSubTargetCat)
-                            }
-                            className="px-2 py-1 text-[11px] font-medium text-white bg-teal-700 hover:bg-teal-800 rounded"
-                          >
-                            Save
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setInlineNewSubTxId(null)}
-                            className="px-2 py-1 text-[11px] text-slate-600 hover:text-slate-900"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <CategoryCombobox
-                          categoryConfig={categoryConfig}
-                          category={tx.category}
-                          subcategory={tx.subcategory}
-                          ariaLabel={`Category for ${tx.description}`}
-                          onChange={(cat, sub) => onManualCategorize(tx.id, cat, sub)}
-                          onRequestNewCategory={(typed) => {
-                            setInlineNewSubTxId(null);
-                            setInlineNewCatTxId(tx.id);
-                            setInlineCatInput(typed || '');
-                            setInlineCatSubInput('');
-                          }}
-                          onRequestNewSubcategory={(cat, typed) => {
-                            const fallbackCat = categoryConfig.categories[0]?.name || '';
-                            setInlineNewCatTxId(null);
-                            setInlineNewSubTxId(tx.id);
-                            setInlineSubTargetCat(
-                              cat && cat !== UNKNOWN_CATEGORY ? cat : fallbackCat
-                            );
-                            setInlineSubInput(typed || '');
-                          }}
-                        />
-                      )}
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900 whitespace-nowrap tabular-nums">
-                      {formatCurrency(tx.amount)}
-                    </td>
-                    <td className="py-2 px-3 text-right whitespace-nowrap">
-                      {tx.category !== UNKNOWN_CATEGORY && tx.mappingSource === 'manual' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onQuickMapNormalizedPayee(
-                              tx.normalizedMerchant || tx.description,
-                              tx.category,
-                              tx.subcategory
-                            )
-                          }
-                          className="text-[11px] font-medium text-teal-700 hover:underline"
-                          title="Save this category mapping for all transactions with this Payee"
-                        >
-                          Map Payee
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        {filteredLedger.length > 250 && (
-          <p className="text-xs text-slate-500 mt-2">
-            Displaying first 250 matching rows. Narrow with search or category filter, or export CSV for all rows.
-          </p>
-        )}
       </div>
     </div>
   );

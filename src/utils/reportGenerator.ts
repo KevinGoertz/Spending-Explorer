@@ -97,7 +97,7 @@ export function generateStandaloneHtmlReport(params: {
   // Top merchants for selected year
   const merchantMap = new Map<string, { total: number; count: number; category: string }>();
   for (const tx of yearTx) {
-    const key = tx.normalizedMerchant || tx.description;
+    const key = tx.matchedPattern || tx.description;
     const prev = merchantMap.get(key) || { total: 0, count: 0, category: tx.category };
     prev.total += tx.amount;
     prev.count += 1;
@@ -356,12 +356,11 @@ export function generateCsvExport(transactions: CategorizedTransaction[]): strin
     'AccountName',
     'AccountNumber',
     'Payee',
-    'NormalizedPayee',
     'Amount',
     'Category',
     'Subcategory',
-    'AliasSource',
-    'MappingSource',
+    'Overridden',
+    'MatchedPattern',
     'IsPaymentOrCredit',
     'SourceFile',
     'SourcePath',
@@ -388,12 +387,11 @@ export function generateCsvExport(transactions: CategorizedTransaction[]): strin
       esc(t.accountName || ''),
       esc(t.accountNumber || ''),
       esc(t.description),
-      esc(t.normalizedMerchant),
       t.amount.toFixed(2),
       esc(t.category),
       esc(t.subcategory),
-      esc(t.aliasSource),
-      esc(t.mappingSource),
+      t.isOverridden ? 'true' : 'false',
+      esc(t.matchedPattern || ''),
       t.isPaymentOrCredit ? 'true' : 'false',
       esc(t.sourceFile),
       esc(t.sourcePath),

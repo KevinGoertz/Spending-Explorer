@@ -65,16 +65,58 @@ PAYMENT_KEYWORDS = [
     "ELECTRONIC PAYMENT",
     "MOBILE PAYMENT",
     "CREDIT CARD PAYMENT",
+    "CARD PAYMENT",
+    "CREDIT CARD PMT",
     "PAYMENT RECEIVED",
     "THANK YOU FOR YOUR PAYMENT",
+    "PREAUTHORIZED PAYMENT",
+    "PRE-AUTHORIZED PAYMENT",
+    "PREAUTH PAYMENT",
+    "PAIEMENT MERCI",
+    "PAIEMENT RECU",
     "ACH PMT",
     "DIRECT DEBIT PAYMENT",
+    "BILL PAYMENT",
+    "BILL PMT",
+    "MB-CREDIT CARD",
+    "CREDIT CARD/LOC PAY",
+    "LOAN PAYMENT",
+    "MORTGAGE PAYMENT",
+    "LOC PAYMENT",
+    "LINE OF CREDIT PAYMENT",
     "VISA INFINITE CASH BACK",
     "CASH BACK SENT TO",
     "CREDITBALANCEREFUND",
     "CREDIT BALANCE REFUND",
     "CREDIT VOUCHER",
     "STATEMENT CREDIT",
+    "REWARD CREDIT",
+    "CASH BACK CREDIT",
+    "BANK TRANSFER",
+    "ACCOUNT TRANSFER",
+    "INTERNAL TRANSFER",
+    "ONLINE TRANSFER",
+    "MOBILE TRANSFER",
+    "FUNDS TRANSFER",
+    "WIRE TRANSFER",
+    "BALANCE TRANSFER",
+    "OVERDRAFT TRANSFER",
+    "INTERAC E-TRANSFER",
+    "E-TRANSFER",
+    "ETRANSFER",
+    "MB-TRANSFER",
+    "SAVINGS TRANSFER",
+    "CHECKING TRANSFER",
+    "CHEQUING TRANSFER",
+    "TFSA TRANSFER",
+    "RRSP TRANSFER",
+]
+
+PAYMENT_PATTERNS = [
+    re.compile(r"\\b(?:TRANSFER|TFR|XFER|TRF)\\s+(?:TO|FROM)\\b", re.I),
+    re.compile(r"\\b(?:TO|FROM)\\s+(?:CHEQ(?:U|I)NG|CHECKING|SAVINGS|LOC|LINE OF CREDIT|TFSA|RRSP|VISA|MASTERCARD|AMEX|CREDIT CARD)\\b", re.I),
+    re.compile(r"\\bE-?TRF\\b", re.I),
+    re.compile(r"\\bPAY\\s+(?:VISA|MASTERCARD|AMEX|C/C|CREDIT CARD)\\b", re.I),
 ]
 
 MONTH_ABBR = {
@@ -197,7 +239,9 @@ def normalize_merchant(raw: str) -> str:
 
 def is_likely_payment(description: str) -> bool:
     up = description.upper()
-    return any(kw in up for kw in PAYMENT_KEYWORDS)
+    if any(kw in up for kw in PAYMENT_KEYWORDS):
+        return True
+    return any(rx.search(description) for rx in PAYMENT_PATTERNS)
 
 
 def parse_amount(raw: str) -> Optional[float]:
@@ -564,7 +608,7 @@ def parse_pdf_statement(pdf_path: Path, rel_path: str, card_name: str) -> Tuple[
         ):
             return
         iso, year, month = parsed_dt
-        is_payment = in_payments or is_likely_payment(desc_clean) or amount < 0
+        is_payment = in_payments or is_likely_payment(desc_clean)
         txs.append(
             {
                 "Date": iso,
@@ -573,8 +617,8 @@ def parse_pdf_statement(pdf_path: Path, rel_path: str, card_name: str) -> Tuple[
                 "Card": card_name,
                 "AccountName": account_name,
                 "AccountNumber": account_number,
+                "Payee": desc_clean,
                 "Description": desc_clean,
-                "NormalizedMerchant": normalize_merchant(desc_clean),
                 "Amount": f"{amount:.2f}",
                 "AmountNum": amount,
                 "IsPaymentOrCredit": "true" if is_payment else "false",
@@ -615,19 +659,19 @@ def parse_pdf_statement(pdf_path: Path, rel_path: str, card_name: str) -> Tuple[
             else:
                 continue
 
-        if (
-            any(
-                h in up
-                for h in (
-                    "PAYMENTS AND OTHER CREDITS",
-                    "PAYMENTS & CREDITS",
-                    "PAYMENTS RECEIVED",
-                    "RETURNS AND OTHER CREDITS",
-                )
-            )
-            or up == "PAYMENTS"
-        ):
+        if up in ("PAYMENTS", "PAYMENTS RECEIVED", "CREDIT CARD PAYMENTS", "PAIEMENTS"):
             in_payments = True
+            pending_tx = None
+            continue
+        if any(
+            h in up
+            for h in (
+                "PAYMENTS AND OTHER CREDITS",
+                "PAYMENTS & CREDITS",
+                "RETURNS AND OTHER CREDITS",
+            )
+        ):
+            in_payments = False
             pending_tx = None
             continue
         if any(
@@ -735,39 +779,36 @@ def load_mapping_rules(config_dir: Path, mappings_arg: Optional[str]) -> List[di
     return sorted(rules, key=lambda r: (int(r.get("priority", 50)), -len(str(r.get("pattern") or ""))))
 
 
-def apply_mapping_rules(tx: dict, rules: List[dict]) -> Tuple[str, str]:
+def apply_mapping_rules(tx: dict, rules: List[dict]) -> Tuple[str, str, str]:
     desc_raw = tx["Description"]
-    norm_raw = tx["NormalizedMerchant"]
     for r in rules:
         pat = (r.get("pattern") or "").strip()
         if not pat:
             continue
         mtype = r.get("matchType", "contains")
         cs = bool(r.get("caseSensitive", False))
-        targets = [desc_raw, norm_raw]
         matched = False
 
         if mtype == "regex":
             flags = 0 if cs else re.IGNORECASE
             try:
-                matched = any(re.search(pat, t, flags) for t in targets)
+                matched = bool(re.search(pat, desc_raw, flags))
             except re.error:
                 matched = False
         else:
             needle = pat if cs else pat.upper()
-            for t in targets:
-                hay = t if cs else t.upper()
-                if mtype == "exact" and hay == needle:
-                    matched = True
-                elif mtype == "startsWith" and hay.startswith(needle):
-                    matched = True
-                elif mtype == "contains" and needle in hay:
-                    matched = True
+            hay = desc_raw if cs else desc_raw.upper()
+            if mtype == "exact" and hay == needle:
+                matched = True
+            elif mtype == "startsWith" and hay.startswith(needle):
+                matched = True
+            elif mtype == "contains" and needle in hay:
+                matched = True
 
         if matched:
-            return r.get("category") or "Unknown", r.get("subcategory") or "General"
+            return r.get("category") or "Unknown", r.get("subcategory") or "General", pat
 
-    return "Unknown", "Unknown"
+    return "Unknown", "Unknown", ""
 
 
 def print_statement_coverage(statement_records: List[dict]) -> None:
@@ -989,16 +1030,18 @@ def main() -> None:
             print(f"  [{idx}/{len(matched_files)}] {rel_path} ({card_name}) -> {len(extracted)} tx")
             file_counts: Counter = Counter()
             for tx in extracted:
-                base_key = (tx["Date"], tx["Amount"], tx["NormalizedMerchant"], tx["Card"])
+                base_key = (tx["Date"], tx["Amount"], tx["Payee"], tx["Card"])
                 file_counts[base_key] += 1
                 dedup_key = (*base_key, file_counts[base_key])
                 if dedup_key in seen_keys:
                     duplicates += 1
                     continue
                 seen_keys.add(dedup_key)
-                cat, sub = apply_mapping_rules(tx, rules)
+                cat, sub, pat = apply_mapping_rules(tx, rules)
                 tx["Category"] = cat
                 tx["Subcategory"] = sub
+                tx["Overridden"] = "false"
+                tx["MatchedPattern"] = pat
                 all_rows.append(tx)
         except Exception as exc:
             fallback_yr, _ = infer_statement_period([], rel_path, full_path.name)
@@ -1023,12 +1066,13 @@ def main() -> None:
         "Card",
         "AccountName",
         "AccountNumber",
-        "Description",
-        "NormalizedMerchant",
+        "Payee",
         "Amount",
-        "IsPaymentOrCredit",
         "Category",
         "Subcategory",
+        "Overridden",
+        "MatchedPattern",
+        "IsPaymentOrCredit",
         "SourceFile",
         "SourcePath",
     ]
