@@ -96,7 +96,7 @@ When opening your PR, fill out [`.github/pull_request_template.md`](.github/pull
 
 ## Contributor License & Future Commercial Rights
 
-Spending Explorer releases are currently provided free of charge, while the copyright holder preserves the option to offer paid licenses, commercial editions, or paid services in the future (see [`LICENSE`](LICENSE)).
+Spending Explorer is published under the **PolyForm Noncommercial License 1.0.0** (see [`LICENSE`](LICENSE)) so users and contributors can freely run, modify, and submit improvements for noncommercial use, while the copyright holder preserves all rights to offer commercial licenses, paid editions, or paid services in the future.
 
 By submitting a pull request or other contribution to this repository, you confirm that:
 1. The contribution is your original work (or you have the legal right to submit it).

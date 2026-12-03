@@ -122,7 +122,7 @@ Tauri v2 is pre-configured with `[lib] crate-type = ["staticlib", "cdylib", "rli
 ## GitHub Release Automation & Public Feedback Repo
 
 - **Releases**: Pushing a version tag (`git tag v0.1.0 && git push origin v0.1.0`) or manually triggering **Release Windows Installer** in GitHub Actions (`.github/workflows/release.yml`) builds `.exe` and `.msi` installers and attaches them to a draft GitHub Release.
-- **Code Owner Reviews**: Pull requests run automated typecheck & build validation (`.github/workflows/ci.yml`) and require Code Owner approval (`.github/CODEOWNERS`).
+- **Code Owner Reviews**: Pull requests run automated typecheck, test, and build validation (`.github/workflows/ci.yml`) and require Code Owner approval (`.github/CODEOWNERS`).
 - **Public Feedback Hub (Optional)**: Copy `docs/github-feedback-repo/` into a dedicated public feedback repo (e.g., `spending-explorer-feedback`) and set `feedbackIssuesUrl` in `src/config/product.ts`.
 
 ---
@@ -130,4 +130,8 @@ Tauri v2 is pre-configured with `[lib] crate-type = ["staticlib", "cdylib", "rli
 ## Contributing & Licensing
 
 - **Contributions**: See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, privacy guidelines, PR review rules, and contributor terms.
-- **License**: Copyright (c) 2026 Spending Explorer. See [`LICENSE`](LICENSE). Releases are provided free to users while retaining the copyright holder's option to offer paid or commercial editions in the future.
+- **License**: Licensed under the **PolyForm Noncommercial License 1.0.0** (see [`LICENSE`](LICENSE)). Anyone is free to download, run, modify, and contribute for personal and other noncommercial purposes, while all commercial uses require a separate commercial license from the copyright holder.
+
+```text
+Required Notice: Copyright (c) 2026 Spending Explorer
+```
