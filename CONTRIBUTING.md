@@ -8,7 +8,7 @@ Thank you for your interest in contributing to **Spending Explorer**! Because th
 - [Development Setup](#development-setup)
 - [Verification Checklist](#verification-checklist)
 - [Project Structure](#project-structure)
-- [Contributor License & Future Commercial Rights](#contributor-license--future-commercial-rights)
+- [License & Contributions](#license--contributions)
 - [Maintainer GitHub Branch Protection Setup](#maintainer-github-branch-protection-setup)
 
 ---
@@ -94,13 +94,13 @@ When opening your PR, fill out [`.github/pull_request_template.md`](.github/pull
 
 ---
 
-## Contributor License & Future Commercial Rights
+## License & Contributions
 
-Spending Explorer is published under the **PolyForm Noncommercial License 1.0.0** (see [`LICENSE`](LICENSE)) so users and contributors can freely run, modify, and submit improvements for noncommercial use, while the copyright holder preserves all rights to offer commercial licenses, paid editions, or paid services in the future.
+Spending Explorer is free, open-source software licensed under the **GNU General Public License v2 (`GPL-2.0-only`)** (see [`LICENSE`](LICENSE)). Anyone is free to use, study, modify, and share the software, and anyone who distributes modified versions or derivative works must also share the complete source code under the same GPL v2 license.
 
-By submitting a pull request or other contribution to this repository, you confirm that:
+Contributions follow standard open-source **inbound = outbound** licensing. By submitting a pull request or other contribution to this repository, you confirm that:
 1. The contribution is your original work (or you have the legal right to submit it).
-2. You grant the project copyright holder a **perpetual, worldwide, non-exclusive, royalty-free, irrevocable license** to use, copy, modify, distribute, sublicense, and re-license your contribution under both free/open and commercial terms as part of Spending Explorer.
+2. You license your contribution under the **GNU General Public License v2 (`GPL-2.0-only`)** for inclusion in Spending Explorer.
 
 ---
 

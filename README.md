@@ -129,9 +129,5 @@ Tauri v2 is pre-configured with `[lib] crate-type = ["staticlib", "cdylib", "rli
 
 ## Contributing & Licensing
 
-- **Contributions**: See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, privacy guidelines, PR review rules, and contributor terms.
-- **License**: Licensed under the **PolyForm Noncommercial License 1.0.0** (see [`LICENSE`](LICENSE)). Anyone is free to download, run, modify, and contribute for personal and other noncommercial purposes, while all commercial uses require a separate commercial license from the copyright holder.
-
-```text
-Required Notice: Copyright (c) 2026 Spending Explorer
-```
+- **Contributions**: Open-source contributions are welcome! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, privacy guidelines, and PR review rules.
+- **License**: Licensed under the **GNU General Public License v2 (`GPL-2.0-only`)** (see [`LICENSE`](LICENSE)). Spending Explorer is free software: anyone is free to use, study, modify, and share it, provided any distributed modifications or derivative works remain free and open-source under the same GPL v2 terms.

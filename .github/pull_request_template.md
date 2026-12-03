@@ -12,5 +12,5 @@
 - [ ] Updated `README.md` or user-facing documentation if behavior changed
 - [ ] Ready for Code Owner review
 
-## Contributor Rights Confirmation
-By submitting this pull request, you confirm that your contribution is your original work and that you agree to the contributor terms in [CONTRIBUTING.md](../CONTRIBUTING.md).
+## Contributor License Confirmation
+By submitting this pull request, you confirm that your contribution is your original work, that you license it under the [GNU General Public License v2](../LICENSE), and that you agree to the guidelines in [CONTRIBUTING.md](../CONTRIBUTING.md).

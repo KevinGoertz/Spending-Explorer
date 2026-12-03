@@ -3,6 +3,7 @@ name = "spending-explorer"
 version = "0.1.0"
 description = "Private local-first multi-year credit card statement extractor and spending analyzer"
 authors = ["Spending Explorer"]
+license = "GPL-2.0-only"
 edition = "2021"
 
 [lib]

@@ -13,3 +13,5 @@ local-data/
 data/
 *.csv
 !public/*.csv
+*.pdf
+public/assets/aistudio/
